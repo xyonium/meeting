@@ -72,15 +72,20 @@ jobs:
           cache-to: type=gha,mode=max
 
       # 确认补丁文件落在后端目录根下（LocalAI 以 /backends/<name>/run.sh 启动）
+      # 基础镜像极简，没有 sh/python 可执行 PATH，所以用 docker cp 取证而不是 run
       - name: Check image layout
         if: github.event_name != 'pull_request'
         run: |
           IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
-          docker run --rm --entrypoint sh "$IMG" -c '
-            ls -l /backend.py /run.sh &&
-            echo "--- patch markers ---" &&
-            grep -c "_split_at_silence\|_join_pieces" /backend.py
-          '
+          CID=$(docker create "$IMG")
+          docker cp "$CID":/backend.py /tmp/backend-in-image.py
+          docker cp "$CID":/run.sh /tmp/run-in-image.sh
+          docker rm "$CID" >/dev/null
+          ls -l /tmp/backend-in-image.py /tmp/run-in-image.sh
+          MARKERS=$(grep -c "_split_at_silence\|_join_pieces" /tmp/backend-in-image.py)
+          echo "patch markers found: $MARKERS"
+          test "$MARKERS" -ge 3
+          diff -q /tmp/backend-in-image.py localai-asr-backend/backend.py
 
       # 只改了 20 KB 的 backend.py：必须确认增量层没有把 venv 重新打包
       - name: Check image delta
