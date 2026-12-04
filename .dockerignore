@@ -1,0 +1,8 @@
+.git
+.github
+samples/
+data/
+cache/
+__pycache__/
+*.pyc
+localai-asr-backend/
