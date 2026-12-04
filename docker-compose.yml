@@ -1,6 +1,6 @@
 services:
   meeting-asr:
-    image: meeting-asr-service:v0.1
+    image: meeting-asr-service:v2.0
     build: .
     container_name: meeting-asr-service
     restart: unless-stopped
@@ -9,6 +9,13 @@ services:
     environment:
       - NVIDIA_VISIBLE_DEVICES=2
       - ASR_DEVICE=cuda:0
+      # ASR 由 LocalAI 承载：本容器不再加载 1.7B 的 ASR 模型（省 ~5 GB 显存），
+      # 只保留声纹/分离模型。想切回本地推理把这里改成 local。
+      - ASR_BACKEND=localai
+      - LOCALAI_BASE_URL=http://172.17.0.1:8080
+      - LOCALAI_ASR_MODEL=qwen3-asr-batched
+      - LOCALAI_ASR_CONCURRENCY=8
+      # 本地引擎（ASR_BACKEND=local）时才会用到
       - QWEN_ASR_MODEL_PATH=/models/qwen3-asr-1.7b
       - VOICEPRINT_STORE_PATH=/data/voiceprints.json
     volumes:

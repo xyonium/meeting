@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 import soundfile as sf
 
-from app.asr_engines import ParaformerASREngine, Qwen3ASREngine
+from app.asr_engines import LocalAIASREngine, ParaformerASREngine, Qwen3ASREngine
 from app.cleanup import cleanup_turns
 from app.multitrack import analyse_tracks, best_channel_audio
 from app.reliability import score_segments, summarise as summarise_reliability
@@ -70,11 +70,26 @@ class MeetingPipeline:
         voiceprint_store_path: str = "/data/voiceprints.json",
         lexicon_path: str = "/data/lexicon.json",
         seed_lexicon_path: Optional[str] = None,
+        asr_backend: Optional[str] = None,
+        localai_url: Optional[str] = None,
+        localai_model: Optional[str] = None,
     ) -> None:
         self.device = device
         self.diarizer = MeetingDiarizer(device=device, voiceprint_store_path=voiceprint_store_path)
         self._qwen_model_path = qwen_model_path
-        self.qwen_engine = Qwen3ASREngine(model_path=qwen_model_path, device=device)
+
+        # ASR_BACKEND=localai 时模型由 LocalAI 承载，本进程不再占显存；
+        # 默认仍走本地引擎，切回来只需改环境变量。
+        self.asr_backend = (asr_backend or os.environ.get("ASR_BACKEND", "local")).lower()
+        self._qwen_engine_local = None
+        self._localai_engine = None
+        if self.asr_backend in ("localai", "remote"):
+            self._localai_engine = LocalAIASREngine(
+                base_url=localai_url or os.environ.get("LOCALAI_BASE_URL", "http://127.0.0.1:8080"),
+                model=localai_model or os.environ.get("LOCALAI_ASR_MODEL", "qwen3-asr-batched"),
+                concurrency=int(os.environ.get("LOCALAI_ASR_CONCURRENCY", "8")),
+                api_key=os.environ.get("LOCALAI_API_KEY") or None,
+            )
         self.paraformer_engine = ParaformerASREngine(device=device)
 
         # Domain lexicon: seeded once from a shipped seed file, then grown by user
@@ -103,7 +118,8 @@ class MeetingPipeline:
         except Exception:
             pass
 
-        self.qwen_engine = Qwen3ASREngine(model_path=self._qwen_model_path, device=self.device)
+        # qwen_engine 是延迟构造的属性，置空即释放；localai 模式下本来就没加载
+        self._qwen_engine_local = None
         self.paraformer_engine = ParaformerASREngine(device=self.device)
         self.diarizer.unload_models()
 
@@ -121,13 +137,37 @@ class MeetingPipeline:
 
     def loaded_state(self) -> dict:
         return {
-            "qwen3_asr_loaded": self.qwen_engine._model is not None,
+            "qwen3_asr_loaded": (
+                self._qwen_engine_local is not None
+                and self._qwen_engine_local._model is not None
+            ),
+            "asr_backend": self.asr_backend,
+            "localai_model": getattr(self._localai_engine, "model", None),
             "device": self.device,
         }
+
+    @property
+    def qwen_engine(self):
+        """本地 Qwen3-ASR 引擎，按需构造（localai 模式下不加载模型）。"""
+        if self._qwen_engine_local is None:
+            self._qwen_engine_local = Qwen3ASREngine(
+                model_path=self._qwen_model_path, device=self.device
+            )
+        return self._qwen_engine_local
 
     def _get_engine(self, name: str):
         if name == "paraformer":
             return self.paraformer_engine
+        if name == "localai":
+            if self._localai_engine is None:
+                self._localai_engine = LocalAIASREngine(
+                    base_url=os.environ.get("LOCALAI_BASE_URL", "http://127.0.0.1:8080"),
+                    model=os.environ.get("LOCALAI_ASR_MODEL", "qwen3-asr-batched"),
+                    concurrency=int(os.environ.get("LOCALAI_ASR_CONCURRENCY", "8")),
+                )
+            return self._localai_engine
+        if self.asr_backend in ("localai", "remote") and self._localai_engine is not None:
+            return self._localai_engine
         return self.qwen_engine
 
     def process_file(
