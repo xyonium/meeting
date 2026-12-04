@@ -71,6 +71,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # 确认补丁文件落在后端目录根下（LocalAI 以 /backends/<name>/run.sh 启动）
+      - name: Check image layout
+        if: github.event_name != 'pull_request'
+        run: |
+          IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
+          docker run --rm --entrypoint sh "$IMG" -c '
+            ls -l /backend.py /run.sh &&
+            echo "--- patch markers ---" &&
+            grep -c "_split_at_silence\|_join_pieces" /backend.py
+          '
+
       # 只改了 20 KB 的 backend.py：必须确认增量层没有把 venv 重新打包
       - name: Check image delta
         if: github.event_name != 'pull_request'
