@@ -29,6 +29,15 @@ jobs:
       - name: Verify patched backend parses
         run: python3 -m py_compile localai-asr-backend/backend.py && echo "syntax OK"
 
+      # 基础镜像解压后 ~9.2 GB，标准 runner 只剩 ~14 GB，必须先腾空间
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af || true
+          df -h / | tail -1
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
