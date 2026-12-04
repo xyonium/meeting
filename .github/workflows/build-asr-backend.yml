@@ -77,7 +77,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
-          CID=$(docker create "$IMG")
+          CID=$(docker create "$IMG" /bin/true)
           docker cp "$CID":/backend.py /tmp/backend-in-image.py
           docker cp "$CID":/run.sh /tmp/run-in-image.sh
           docker rm "$CID" >/dev/null
