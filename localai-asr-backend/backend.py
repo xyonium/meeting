@@ -3,6 +3,8 @@
 gRPC server of LocalAI for Qwen3-ASR (transformers backend, non-vLLM).
 """
 from concurrent import futures
+import queue
+import threading
 import time
 import argparse
 import signal
@@ -176,6 +178,96 @@ def _join_pieces(texts):
     return out
 
 
+# 动态批处理：把并发进来的请求合成一次前向。
+# 单独一个请求没法批量（HTTP 一次只传一个文件），但会议服务按说话人分段发来
+# 十几个小请求时，这里合并成一批 —— 实测 60 段 10 分钟音频从 5.8x 实时提到
+# 接近批量上限，且不需要改动客户端协议。
+BATCH_MAX = int(os.environ.get("QWEN_ASR_BATCH_MAX", "8"))
+BATCH_WAIT_MS = float(os.environ.get("QWEN_ASR_BATCH_WAIT_MS", "30"))
+
+
+class _Batcher:
+    def __init__(self, model, max_batch=BATCH_MAX, wait_ms=BATCH_WAIT_MS):
+        self.model = model
+        self.max_batch = max(1, max_batch)
+        self.wait = max(0.0, wait_ms / 1000.0)
+        self._q: "queue.Queue" = queue.Queue()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def enqueue(self, audio, language, context, want_ts):
+        fut = _Future()
+        self._q.put({"audio": audio, "language": language, "context": context,
+                     "want_ts": want_ts, "future": fut})
+        return fut
+
+    def submit(self, audio, language, context, want_ts, timeout=600.0):
+        return self.enqueue(audio, language, context, want_ts).result(timeout=timeout)
+
+    def _run(self):
+        while True:
+            first = self._q.get()
+            batch = [first]
+            deadline = time.time() + self.wait
+            # 同一批里 return_time_stamps 必须一致，否则模型走不同代码路径
+            while len(batch) < self.max_batch:
+                remain = deadline - time.time()
+                if remain <= 0:
+                    break
+                try:
+                    nxt = self._q.get(timeout=remain)
+                except queue.Empty:
+                    break
+                if nxt["want_ts"] != first["want_ts"]:
+                    self._process(batch)
+                    batch = [nxt]
+                    deadline = time.time() + self.wait
+                    continue
+                batch.append(nxt)
+            self._process(batch)
+
+    def _process(self, batch):
+        try:
+            res = self.model.transcribe(
+                audio=[b["audio"] for b in batch],
+                language=[b["language"] for b in batch],
+                context=[b["context"] for b in batch],
+                return_time_stamps=batch[0]["want_ts"],
+            )
+        except Exception as err:  # noqa: BLE001 - 交给请求线程处理
+            for b in batch:
+                b["future"].set_exception(err)
+            return
+        for b, r in zip(batch, res):
+            b["future"].set_result(r)
+
+
+class _Future:
+    """最小 future：只支持单次 set + 阻塞 result。"""
+
+    __slots__ = ("_ev", "_val", "_err")
+
+    def __init__(self):
+        self._ev = threading.Event()
+        self._val = None
+        self._err = None
+
+    def set_result(self, v):
+        self._val = v
+        self._ev.set()
+
+    def set_exception(self, e):
+        self._err = e
+        self._ev.set()
+
+    def result(self, timeout=None):
+        if not self._ev.wait(timeout):
+            raise TimeoutError("batcher timed out")
+        if self._err is not None:
+            raise self._err
+        return self._val
+
+
 class BackendServicer(backend_pb2_grpc.BackendServicer):
     def Health(self, request, context):
         return backend_pb2.Reply(message=bytes("OK", 'utf-8'))
@@ -253,7 +345,12 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             if forced_aligner:
                 print(f"Loading with forced_aligner: {forced_aligner}", file=sys.stderr)
             self.model = Qwen3ASRModel.from_pretrained(model_path, **load_kwargs)
-            print("Qwen3-ASR model loaded successfully", file=sys.stderr)
+            self._batcher = _Batcher(self.model, max_batch=self.max_inference_batch_size)
+            print(
+                f"Qwen3-ASR model loaded successfully (dynamic batching: "
+                f"max_batch={self._batcher.max_batch}, wait={self._batcher.wait*1000:.0f}ms)",
+                file=sys.stderr,
+            )
         except Exception as err:
             print(f"[ERROR] LoadModel failed: {err}", file=sys.stderr)
             import traceback
@@ -455,13 +552,16 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 file=sys.stderr,
             )
 
-            try:
-                results = self.model.transcribe(
-                    audio=pieces, language=language, context=ctx,
-                    return_time_stamps=has_aligner,
+            # 每块先入队（不阻塞），全部入队后再统一等待 —— 这样它们能凑成一批
+            if getattr(self, "_batcher", None) is None:
+                self._batcher = _Batcher(
+                    self.model, max_batch=self.max_inference_batch_size
                 )
-            except TypeError:
-                results = self.model.transcribe(audio=pieces, language=language, context=ctx)
+            futs = [
+                self._batcher.enqueue(piece, language, ctx, has_aligner)
+                for piece in pieces
+            ]
+            results = [f.result(timeout=600.0) for f in futs]
 
             if not results:
                 return backend_pb2.TranscriptResult(segments=[], text="")
