@@ -35,7 +35,7 @@
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
 | `ASR_BACKEND` | `local` | `local` 本地推理；`localai` 走 LocalAI |
-| `LOCALAI_BASE_URL` | `http://127.0.0.1:8080` | LocalAI 地址 |
+| `LOCALAI_BASE_URL` | `http://127.0.0.1:8080` | LocalAI 地址；容器部署时用 `http://172.17.0.1:8080`（宿主机网关） |
 | `LOCALAI_ASR_MODEL` | `qwen3-asr-batched` | 模型名 |
 | `LOCALAI_ASR_CONCURRENCY` | `8` | 并发请求数；后端会把这些请求合成一批，8 路是实测拐点 |
 | `ASR_DEVICE` | `cuda:0` | 分离/声纹所在设备 |
@@ -78,4 +78,7 @@ docker build -t meeting-asr-backend localai-asr-backend
 | ASR（LocalAI，60 段 8 并发） | 24.2 s（24.8× 实时） |
 | **端到端** | **56.7 s** |
 
-容器显存：本地模式 5,612 MiB → LocalAI 模式 442 MiB。
+容器显存：本地模式 5,612 MiB → LocalAI 模式约 1.1 GB（只剩声纹/分离模型）。
+
+生产容器由 Arcane 的项目 `meeting` 管理（`docker-compose.yml` 即其 compose），
+端口映射 `8920:8920`，`network_mode` 为 bridge。
