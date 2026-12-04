@@ -1,6 +1,6 @@
 services:
   meeting:
-    image: meeting-asr-service:v2.0
+    image: ghcr.io/xyonium/meeting:latest
     container_name: meeting-ui
     restart: unless-stopped
     ports:
