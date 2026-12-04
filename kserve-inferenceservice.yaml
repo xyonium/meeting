@@ -1,0 +1,67 @@
+# 未来阶段 2 直接部署到 scrke2 (KServe RawDeployment + KEDA + HAMi) 的参考清单
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: meeting-asr-diarizer
+  namespace: ai-serving
+  annotations:
+    serving.kserve.io/deploymentMode: RawDeployment
+    serving.kserve.io/autoscalerClass: keda
+spec:
+  predictor:
+    minReplicas: 0
+    maxReplicas: 2
+    scaleTarget: 1
+    containers:
+      - name: kserve-container
+        image: jcr.savorcare.com/ai/meeting-asr-service:v0.1
+        ports:
+          - containerPort: 8000
+            protocol: TCP
+        env:
+          - name: ASR_DEVICE
+            value: "cuda:0"
+          - name: QWEN_ASR_MODEL_PATH
+            value: "/models/qwen3-asr-1.7b"
+          - name: VOICEPRINT_STORE_PATH
+            value: "/data/voiceprints.json"
+          - name: MODELSCOPE_CACHE
+            value: "/cache/modelscope"
+        resources:
+          limits:
+            cpu: "6"
+            memory: "16Gi"
+            nvidia.com/gpu: "1"
+            # 启用 HAMi 显存切分时取消注释（单卡 V100 32GB 仅占 8GB）：
+            # nvidia.com/gpumem: "8192"
+          requests:
+            cpu: "2"
+            memory: "8Gi"
+            nvidia.com/gpu: "1"
+        volumeMounts:
+          - name: truenas-models
+            mountPath: /models
+            readOnly: true
+          - name: truenas-cache
+            mountPath: /cache
+          - name: voiceprints-data
+            mountPath: /data
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 10
+          periodSeconds: 5
+    volumes:
+      - name: truenas-models
+        nfs:
+          server: truenas.savorcare.com
+          path: /mnt/pool/ai-models
+      - name: truenas-cache
+        nfs:
+          server: truenas.savorcare.com
+          path: /mnt/pool/ai-cache
+      - name: voiceprints-data
+        nfs:
+          server: truenas.savorcare.com
+          path: /mnt/pool/ai-voiceprints

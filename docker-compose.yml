@@ -1,0 +1,24 @@
+services:
+  meeting-asr:
+    image: meeting-asr-service:v0.1
+    build: .
+    container_name: meeting-asr-service
+    restart: unless-stopped
+    ports:
+      - "8900:8000"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=2
+      - ASR_DEVICE=cuda:0
+      - QWEN_ASR_MODEL_PATH=/models/qwen3-asr-1.7b
+      - VOICEPRINT_STORE_PATH=/data/voiceprints.json
+    volumes:
+      - /home/eli/models/.artifacts/huggingface/ebb8e91d7e9b0e8da4bda023959000f70685cbf10d95d300af54cab8cd477a19/snapshot:/models/qwen3-asr-1.7b:ro
+      - /home/eli/meeting-asr-service/cache:/cache
+      - /home/eli/meeting-asr-service/data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["2"]
+              capabilities: [gpu]

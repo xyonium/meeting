@@ -1,0 +1,114 @@
+{
+  "version": 2,
+  "_comment": [
+    "Seeded once on first start; the live copy at /data/lexicon.json then grows from user corrections.",
+    "Design rules learned from review:",
+    "  * only multi-character, OBSERVED mis-transcriptions; single characters are rejected because they corrupt real words (模/膜);",
+    "  * `guards` lists longer legitimate words that contain the variant, so 亚微 never rewrites 亚微米;",
+    "  * never map a REAL vocabulary item onto another one — 脑动脉 is a genuine artery and is deliberately NOT a variant of 桡动脉;",
+    "  * entries with no variants are term hints for the UI autocomplete only, they never rewrite text."
+  ],
+  "entries": [
+    {
+      "canonical": "雅培",
+      "variants": ["亚培", "亚微", "亚博", "雅河"],
+      "guards": ["亚微米", "亚微秒", "亚微克", "亚微升", "亚微安"],
+      "scope": "meeting:医疗传感",
+      "category": "brand",
+      "note": "Abbott。91.6 分钟实测中自建引擎写成 亚培/亚微/亚博/雅河。guards 防止 亚微米 被误改。"
+    },
+    {
+      "canonical": "东华大学",
+      "variants": ["东八省", "东方斯大学"],
+      "guards": [],
+      "scope": "meeting:医疗传感",
+      "category": "organization",
+      "note": "合作高校之一。注意不要收录 东南大学，那是另一所真实高校。"
+    },
+    {
+      "canonical": "桡动脉",
+      "variants": ["挠动脉"],
+      "guards": [],
+      "scope": "meeting:医疗传感",
+      "category": "medical",
+      "note": "植入位点。刻意不收录 脑动脉 —— 它是真实解剖结构，强改会破坏正确内容。"
+    },
+    {
+      "canonical": "中心静脉",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "medical",
+      "note": "植入位点。"
+    },
+    {
+      "canonical": "迷走神经",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "medical",
+      "note": "神经刺激方向。"
+    },
+    {
+      "canonical": "类风湿",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "medical",
+      "note": ""
+    },
+    {
+      "canonical": "聚乳酸",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "material",
+      "note": "可降解支架材料。"
+    },
+    {
+      "canonical": "可降解支架",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "product",
+      "note": ""
+    },
+    {
+      "canonical": "碳纳米纤维",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "material",
+      "note": ""
+    },
+    {
+      "canonical": "聚酰亚胺",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "material",
+      "note": ""
+    },
+    {
+      "canonical": "葡萄糖氧化酶",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "material",
+      "note": ""
+    },
+    {
+      "canonical": "溶胀",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "term",
+      "note": "膜溶胀。刻意不收录 容量 —— 容量是常用词。"
+    },
+    {
+      "canonical": "灵敏度",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "term",
+      "note": ""
+    },
+    {
+      "canonical": "校准曲线",
+      "variants": [],
+      "scope": "meeting:医疗传感",
+      "category": "term",
+      "note": ""
+    }
+  ]
+}

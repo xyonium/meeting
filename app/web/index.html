@@ -1,0 +1,771 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会议纪要 · 自建转写</title>
+<link rel="icon" type="image/svg+xml" href="/ui/favicon.svg">
+<link rel="apple-touch-icon" href="/ui/favicon.svg">
+<meta name="theme-color" content="#0f1115">
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
+    --fg:#e6e9ef; --muted:#9aa3b2; --accent:#4f8cff; --ok:#3fb950; --warn:#d29922; --err:#f85149;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:14px;align-items:center}
+  header h1{font-size:15px;margin:0;font-weight:600}
+  header .sp{flex:1}
+  header .hint{color:var(--muted);font-size:12px}
+  main{max-width:1100px;margin:0 auto;padding:20px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+  .card h2{font-size:13px;margin:0 0 12px;color:var(--muted);font-weight:600;letter-spacing:.4px}
+  button{background:var(--accent);color:#fff;border:0;border-radius:7px;padding:9px 16px;
+         font-size:13px;cursor:pointer;font-weight:500}
+  button:disabled{background:#2c3340;color:#66707f;cursor:not-allowed}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--fg)}
+  input[type=text],input[type=email],select,textarea{
+    background:var(--panel2);border:1px solid var(--line);color:var(--fg);
+    border-radius:6px;padding:7px 9px;font-size:13px;font-family:inherit}
+  input[type=text],input[type=email]{width:100%}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .drop{border:1px dashed var(--line);border-radius:8px;padding:24px;text-align:center;color:var(--muted)}
+  .drop.over{border-color:var(--accent);color:var(--fg)}
+  #bar{height:5px;background:var(--panel2);border-radius:3px;overflow:hidden;margin-top:10px}
+  #bar>i{display:block;height:100%;width:0;background:var(--accent);transition:width .4s}
+  .status{font-size:12px;color:var(--muted);margin-top:6px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--muted);font-weight:500;font-size:12px}
+  td.t{white-space:nowrap;color:var(--muted);font-variant-numeric:tabular-nums;width:82px}
+  td.spk{width:190px}
+  .turn textarea{width:100%;min-height:52px;resize:vertical}
+  .pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;
+        background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
+  .ok{color:var(--ok)} .warn{color:var(--warn)} .err{color:var(--err)}
+  .muted{color:var(--muted)}
+  pre{white-space:pre-wrap;word-wrap:break-word;background:var(--panel2);
+      border:1px solid var(--line);border-radius:7px;padding:12px;font-size:12.5px;max-height:520px;overflow:auto}
+  details summary{cursor:pointer;color:var(--muted);font-size:12px}
+  .cand{margin:6px 0;padding:8px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:7px}
+  .cand code{background:#0b0d11;padding:1px 5px;border-radius:4px}
+  .tag{font-size:11px;color:var(--warn)}
+  .meter{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;flex:1;min-width:120px}
+  .meter>i{display:block;height:100%;width:0;background:var(--ok);transition:width .12s linear}
+  .meter.sys>i{background:#7c6cff}
+  .rec-row{display:flex;gap:10px;align-items:center;margin:8px 0}
+  .rec-row .lbl{width:64px;color:var(--muted);font-size:12px}
+  .rec-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--err);
+           animation:pulse 1.1s infinite;margin-right:6px}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+  .warnbox{background:#3a2b12;border:1px solid var(--warn);color:#f0d089;
+           border-radius:8px;padding:10px 12px;margin:8px 0;font-size:12.5px}
+  .errbox{background:#3a1618;border:1px solid var(--err);color:#ffb4b0;
+          border-radius:8px;padding:10px 12px;margin:8px 0;font-size:12.5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>会议纪要</h1>
+  <span class="hint">本机 ASR + 本地大模型 · 数据不出内网</span>
+  <span class="sp"></span>
+  <span class="hint" id="health"></span>
+</header>
+
+<main>
+  <!-- 0. 现场录音 -->
+  <section class="card" id="recordCard">
+    <h2>0 · 现场录音（可选）</h2>
+    <div id="recGate"></div>
+    <div id="recBody" style="display:none">
+      <div class="rec-row">
+        <span class="lbl">麦克风</span>
+        <select id="micSelect" style="flex:1;max-width:420px"></select>
+        <button id="selfTest" class="ghost" style="padding:6px 10px">会前自检</button>
+      </div>
+      <div class="rec-row">
+        <span class="lbl">远端声音</span>
+        <label class="muted" style="display:flex;gap:6px;align-items:center">
+          <input type="checkbox" id="captureSystem">
+          同时录制扬声器/系统声音（腾讯会议等远端参会人）
+        </label>
+      </div>
+      <div class="muted" style="font-size:12px;margin:2px 0 10px 74px">
+        勾选后浏览器会弹出共享选择框：<b>必须选「整个屏幕」</b>，并在左下角勾选<b>「同时共享系统音频」</b>；
+        选「窗口」不会出现音频选项。若戴耳机开会则不必勾选。
+      </div>
+
+      <div class="rec-row">
+        <input type="text" id="recTitle" placeholder="会议名称（可留空）" style="max-width:280px">
+        <button id="recStart">开始录音</button>
+        <button id="recStop" class="ghost" disabled>停止</button>
+        <span class="status" id="recState"></span>
+      </div>
+
+      <div class="rec-row">
+        <span class="lbl">本地</span><div class="meter"><i id="lvlMic"></i></div>
+        <span class="lbl" style="width:150px">已录 <b id="recElapsed">0:00</b></span>
+      </div>
+      <div class="rec-row" id="sysRow" style="display:none">
+        <span class="lbl">远端</span><div class="meter sys"><i id="lvlSys"></i></div>
+        <span class="status" id="recSysState"></span>
+      </div>
+      <div class="status" id="recStats"></div>
+      <div id="recWarn"></div>
+    </div>
+  </section>
+
+  <!-- 1. 上传 -->
+  <section class="card" id="uploadCard">
+    <h2>1 · 上传录音</h2>
+    <div class="drop" id="drop">
+      把音频/视频拖到这里，或
+      <label style="color:var(--accent);cursor:pointer">选择文件
+        <input type="file" id="file" accept="audio/*,video/*" hidden>
+      </label>
+      <div class="status" id="fileName"></div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <label class="muted">说话人上限
+        <select id="maxSpeakers">
+          <option value="6" selected>6（默认）</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+          <option value="5">5</option>
+          <option value="8">8</option>
+        </select>
+      </label>
+      <label class="muted" style="flex:1;min-width:240px">候选声纹账号（逗号分隔，可留空）
+        <input type="text" id="candidates" placeholder="alice@example.com, bob@example.com">
+      </label>
+      <button id="go" disabled>开始转写</button>
+    </div>
+    <div id="bar"><i></i></div>
+    <div class="status" id="prog"></div>
+  </section>
+
+  <!-- 2. 逐字稿 -->
+  <section class="card" id="transcriptCard" style="display:none">
+    <h2>2 · 核对与指认</h2>
+    <div class="row" style="margin-bottom:12px">
+      <span class="muted">说话人：</span>
+      <span id="speakers"></span>
+    </div>
+    <div id="assignBox" style="margin-bottom:14px"></div>
+
+    <div class="row" style="margin-bottom:10px">
+      <button id="applyBtn" class="ghost">应用指认</button>
+      <button id="enrollBtn" class="ghost">建声纹（下次自动认人）</button>
+      <span class="status" id="assignMsg"></span>
+    </div>
+
+    <details style="margin-bottom:10px">
+      <summary>纠正词语（改一个，自动找同类错误）</summary>
+      <div class="row" style="margin-top:10px">
+        <input type="text" id="wrongWord" placeholder="错写，如 亚培" style="width:180px">
+        <input type="text" id="rightWord" placeholder="正确，如 雅培" style="width:180px">
+        <button id="findBtn" class="ghost">查找同类</button>
+        <button id="applyWordsBtn" disabled>确认替换并记住</button>
+      </div>
+      <div id="candidates2" style="margin-top:10px"></div>
+    </details>
+
+    <div style="max-height:520px;overflow:auto">
+      <table id="turns"></table>
+    </div>
+
+    <div class="row" style="margin-top:14px">
+      <input type="text" id="meetingTitle" value="会议纪要" style="width:280px">
+      <button id="minutesBtn">生成纪要</button>
+      <button id="dlTranscript" class="ghost">下载逐字稿</button>
+    </div>
+    <div id="bar2" style="display:none"><div style="height:5px;background:var(--panel2);border-radius:3px;overflow:hidden;margin-top:10px"><i style="display:block;height:100%;width:35%;background:var(--accent)"></i></div></div>
+    <div class="status" id="minutesMsg"></div>
+  </section>
+
+  <!-- 3. 纪要 -->
+  <section class="card" id="minutesCard" style="display:none">
+    <h2>3 · 会议纪要</h2>
+    <div class="row" style="margin-bottom:10px">
+      <button id="dlMinutes" class="ghost">下载 Markdown</button>
+      <span class="status" id="minutesStats"></span>
+    </div>
+    <pre id="minutesOut"></pre>
+  </section>
+</main>
+
+<script src="/ui/recorder.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const state = { jobId:null, result:null, turns:[], assignments:{}, names:{}, candidates:[] };
+
+fetch('/v1/web/llm-check').then(r=>r.json()).then(d=>{
+  if (!d.reachable){
+    const el = document.createElement('div');
+    el.className = 'card';
+    el.innerHTML = `<h2 style="color:var(--err)">本地大模型不可达</h2>
+      <div class="muted">生成纪要会失败。地址：<code>${d.base_url||''}</code></div>
+      <div class="muted" style="margin-top:6px">${d.error||''}</div>
+      <div class="muted" style="margin-top:6px">${d.hint||''}</div>`;
+    document.querySelector('main').prepend(el);
+  } else if (!d.map_model_present || !d.reduce_model_present){
+    const el = document.createElement('div');
+    el.innerHTML = `<span class="warn">⚠ 纪要模型未加载：</span><span class="muted">map=${d.map_model}(${d.map_model_present?'有':'缺'}) reduce=${d.reduce_model}(${d.reduce_model_present?'有':'缺'})</span>`;
+    $('#health').appendChild(el);
+  }
+}).catch(()=>{});
+
+fetch('/v1/speakers').then(r=>r.json()).then(d=>{
+  $('#health').textContent = d.nextcloud_lookup_enabled
+    ? 'Nextcloud 账号查询：已启用' : 'Nextcloud 账号查询：未配置（用人名直填）';
+}).catch(()=>{ $('#health').textContent = '服务未就绪'; });
+
+// ---------- upload ----------
+const drop = $('#drop'), fileInput = $('#file');
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', e => {
+  e.preventDefault(); drop.classList.remove('over');
+  if (e.dataTransfer.files[0]) pick(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener('change', e => { if (e.target.files[0]) pick(e.target.files[0]); });
+
+function pick(f){
+  state.file = f;
+  $('#fileName').textContent = `${f.name} · ${(f.size/1048576).toFixed(1)} MB`;
+  $('#go').disabled = false;
+}
+
+$('#go').addEventListener('click', async () => {
+  if (!state.file) return;
+  const fd = new FormData();
+  fd.append('file', state.file);
+  fd.append('max_speakers', $('#maxSpeakers').value);
+  fd.append('candidate_speakers', $('#candidates').value);
+  $('#go').disabled = true;
+  setProgress(0.02, '上传中…');
+  const r = await fetch('/v1/web/transcribe', { method:'POST', body: fd }).then(r=>r.json());
+  state.jobId = r.job_id;
+  poll(r.job_id, onTranscriptDone);
+});
+
+function setProgress(p, text){
+  $('#bar>i').style.width = (p*100).toFixed(1)+'%';
+  if (text) $('#prog').textContent = text;
+}
+
+async function poll(jobId, done){
+  const started = Date.now();
+  while (true){
+    await new Promise(r=>setTimeout(r, 2000));
+    const j = await fetch(`/v1/jobs/${jobId}?include_result=false`).then(r=>r.json());
+    const secs = ((Date.now()-started)/1000).toFixed(0);
+    if (j.status === 'error'){ setProgress(0, `失败：${j.error}`); return; }
+    setProgress(j.progress || 0.1, `${j.stage} · 已用 ${secs}s`);
+    if (j.status === 'done'){
+      const full = await fetch(`/v1/jobs/${jobId}`).then(r=>r.json());
+      done(full.result); return;
+    }
+  }
+}
+
+// ---------- transcript ----------
+const fmt = t => {
+  const s = Math.round(t); const m = Math.floor(s/60); const h = Math.floor(m/60);
+  return h ? `${h}:${String(m%60).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`
+           : `${m}:${String(s%60).padStart(2,'0')}`;
+};
+
+function onTranscriptDone(res){
+  state.result = res; state.turns = res.turns || [];
+  $('#transcriptCard').style.display = 'block';
+  const spk = [...new Set(state.turns.map(t=>t.speaker))].filter(Boolean);
+  $('#speakers').innerHTML = spk.map(s=>`<span class="pill">${s}</span>`).join(' ');
+  $('#assignBox').innerHTML = spk.map(s => `
+    <div class="row" style="margin:6px 0">
+      <span style="width:96px" class="muted">${s}</span>
+      <input type="email" placeholder="Nextcloud 邮箱" data-spk="${s}" class="emailIn" style="width:240px">
+      <input type="text" placeholder="显示名（可选）" data-spk="${s}" class="nameIn" style="width:160px">
+    </div>`).join('');
+  renderTurns();
+  $('#prog').textContent += ` · 识别 ${res.num_speakers} 人，${state.turns.length} 段`;
+}
+
+function renderTurns(){
+  const rows = state.turns.map((t,i)=>`
+    <tr class="turn">
+      <td class="t">${fmt(t.start)}</td>
+      <td class="spk"><span class="pill ${t.speaker_email?'ok':''}">${t.speaker_label||'?'}</span></td>
+      <td><textarea data-i="${i}">${(t.text||'').replace(/</g,'&lt;')}</textarea></td>
+    </tr>`).join('');
+  $('#turns').innerHTML = `<thead><tr><th>时间</th><th>说话人</th><th>内容（可直接修改）</th></tr></thead><tbody>${rows}</tbody>`;
+  $('#turns').querySelectorAll('textarea').forEach(ta=>{
+    ta.addEventListener('input', e=>{
+      state.turns[+e.target.dataset.i].text = e.target.value;
+    });
+  });
+}
+
+$('#applyBtn').addEventListener('click', async () => {
+  const assignments = {};
+  document.querySelectorAll('.emailIn').forEach(inp=>{
+    if (inp.value.trim()) assignments[inp.dataset.spk] = inp.value.trim();
+  });
+  const names = {};
+  document.querySelectorAll('.nameIn').forEach(inp=>{
+    if (inp.value.trim()) names[inp.dataset.spk] = inp.value.trim();
+  });
+  if (!Object.keys(assignments).length){ $('#assignMsg').textContent = '请先填邮箱'; return; }
+  const r = await fetch('/v1/web/apply-speakers', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ turns: state.turns, assignments, display_names: names, meeting_id: state.jobId })
+  }).then(r=>r.json());
+  state.turns = r.turns; state.assignments = assignments;
+  renderTurns();
+  $('#assignMsg').textContent = '已改写：' + Object.entries(r.relabelled).map(([k,v])=>`${k}→${v} 段`).join('，');
+});
+
+$('#enrollBtn').addEventListener('click', async () => {
+  const assignments = {};
+  document.querySelectorAll('.emailIn').forEach(inp=>{
+    if (inp.value.trim()) assignments[inp.dataset.spk] = inp.value.trim();
+  });
+  if (!Object.keys(assignments).length){ $('#assignMsg').textContent = '请先填邮箱'; return; }
+  $('#assignMsg').textContent = '建声纹中…';
+  const r = await fetch('/v1/web/enroll-from-job', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ job_id: state.jobId, assignments, turns: state.turns })
+  }).then(r=>r.json());
+  if (r.detail){ $('#assignMsg').textContent = r.detail; return; }
+  $('#assignMsg').textContent = r.results.map(x =>
+    x.status==='enrolled' ? `${x.display_name} 已建声纹（${x.seconds_used}s）` : `${x.speaker_label} 跳过：${x.reason}`
+  ).join('；');
+});
+
+// ---------- term propagation ----------
+$('#findBtn').addEventListener('click', async () => {
+  const wrong = $('#wrongWord').value.trim(), correct = $('#rightWord').value.trim();
+  if (!wrong || !correct) return;
+  const text = buildMarkdown();
+  const r = await fetch('/v1/web/terms-propagate', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ wrong, correct, text })
+  }).then(r=>r.json());
+  state.candidates = (r.candidates||[]);
+  if (!state.candidates.length){
+    $('#candidates2').innerHTML = `<div class="muted">没有发现其他疑似写法。</div>`;
+    $('#applyWordsBtn').disabled = true; return;
+  }
+  $('#candidates2').innerHTML = state.candidates.map((c,i)=>`
+    <div class="cand">
+      <label><input type="checkbox" data-i="${i}" ${c.pinyin_match?'checked':''}>
+        <code>${c.text}</code> ×${c.count}
+        <span class="tag">${c.pinyin_match?'同音':'字形差'+c.char_distance}</span></label>
+      <div class="muted" style="font-size:12px;margin-top:4px">${(c.contexts||[])[0]||''}</div>
+    </div>`).join('');
+  $('#applyWordsBtn').disabled = false;
+});
+
+$('#applyWordsBtn').addEventListener('click', () => {
+  const picked = [...document.querySelectorAll('#candidates2 input:checked')]
+    .map(cb => state.candidates[+cb.dataset.i].text);
+  const wrong = $('#wrongWord').value.trim(), correct = $('#rightWord').value.trim();
+  const variants = [wrong, ...picked];
+  let n = 0;
+  state.turns.forEach(t=>{
+    variants.forEach(v=>{
+      if (!v || v===correct) return;
+      const c = (t.text||'').split(v).length-1;
+      if (c){ t.text = t.text.split(v).join(correct); n += c; }
+    });
+  });
+  renderTurns();
+  $('#candidates2').innerHTML = `<div class="ok">已在当前逐字稿替换 ${n} 处</div>`;
+  fetch('/v1/lexicon/correct', {
+    method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body: new URLSearchParams({ wrong, correct })
+  }).catch(()=>{});
+  $('#candidates2').innerHTML += `<div class="muted" style="font-size:12px">已写入词表，下次自动生效</div>`;
+});
+
+// ---------- minutes ----------
+function buildMarkdown(){
+  const head = `# 会议逐字稿\n\n`;
+  return head + state.turns.map(t =>
+    `**[${fmt(t.start)} - ${fmt(t.end)}] ${t.speaker_label||t.speaker}**：${t.text}`).join('\n\n');
+}
+
+$('#dlTranscript').addEventListener('click', () => {
+  download(buildMarkdown(), 'transcript.md');
+});
+
+$('#minutesBtn').addEventListener('click', async () => {
+  $('#minutesBtn').disabled = true;
+  $('#bar2').style.display = 'block';
+  $('#minutesMsg').textContent = '已提交，生成中…';
+  const r = await fetch('/v1/web/minutes', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ markdown: buildMarkdown(), title: $('#meetingTitle').value || '会议纪要' })
+  }).then(r=>r.json());
+  pollMinutes(r.job_id);
+});
+
+async function pollMinutes(jobId){
+  const started = Date.now();
+  while (true){
+    await new Promise(r=>setTimeout(r, 3000));
+    const j = await fetch(`/v1/jobs/${jobId}?include_result=false`).then(r=>r.json());
+    const secs = ((Date.now()-started)/1000).toFixed(0);
+    if (j.status === 'error'){
+      $('#minutesMsg').innerHTML = `<span class="err">失败：${j.error}</span>`;
+      $('#minutesBtn').disabled = false; return;
+    }
+    $('#minutesMsg').textContent = `${j.stage} · 已用 ${secs}s（约 10 分钟）`;
+    if (j.status === 'done'){
+      const full = await fetch(`/v1/jobs/${jobId}`).then(r=>r.json());
+      const res = full.result;
+      state.minutes = res.markdown;
+      $('#minutesCard').style.display = 'block';
+      $('#minutesOut').textContent = res.markdown;
+      $('#minutesStats').textContent =
+        `分段 ${res.chunks} · 调用 ${res.llm_calls} 次 · 用时 ${res.elapsed_sec}s` +
+        (res.errors && res.errors.length ? ` · 警告 ${res.errors.length}` : '');
+      $('#minutesMsg').textContent = '';
+      $('#minutesBtn').disabled = false;
+      $('#minutesCard').scrollIntoView({behavior:'smooth'});
+      return;
+    }
+  }
+}
+
+
+// ===================== 现场录音 =====================
+const rec = { active: null, id: null, timer: null };
+
+function recId() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `rec-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-` +
+         `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-` +
+         Math.random().toString(36).slice(2, 6);
+}
+
+function fmtSecs(n) {
+  n = Math.max(0, Math.floor(n));
+  const m = Math.floor(n / 60), h = Math.floor(m / 60);
+  return h ? `${h}:${String(m%60).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`
+           : `${m}:${String(n%60).padStart(2,'0')}`;
+}
+
+function recWarn(msg, isError) {
+  const box = document.createElement('div');
+  box.className = isError ? 'errbox' : 'warnbox';
+  box.textContent = msg;
+  $('#recWarn').appendChild(box);
+  // The page must stay silent: this capture includes system audio, so an alert sound
+  // would be recorded and transcribed as if a remote participant had spoken.
+  setTimeout(() => box.remove(), 12000);
+}
+
+(async function initRecording() {
+  if (!window.MeetingRecorder) { return; }
+  if (!MeetingRecorder.secureContextOk()) {
+    const httpsUrl = location.href.replace(/^http:/, 'https:');
+    $('#recGate').innerHTML =
+      `<div class="errbox">当前是 <b>HTTP</b> 页面，浏览器禁止网页采集音频（需要安全上下文）。<br>
+       请改用 <a href="${httpsUrl}" style="color:#9ecbff">${httpsUrl}</a>，
+       首次会提示证书不受信任，选择「继续访问」即可。</div>`;
+    return;
+  }
+  $('#recBody').style.display = 'block';
+  await refreshMics();
+  // Changing the microphone in the site settings (the padlock) or plugging a device in
+  // fires "devicechange". Without this the dropdown keeps stale ids and the selection
+  // silently does not correspond to the device that will actually open.
+  if (navigator.mediaDevices.addEventListener) {
+    // devicechange covers hotplug only -- it does NOT fire when the user grants permission
+    // or changes the device in the browser's own settings. So: hotplug listener, plus a
+    // permission-state listener, plus a refresh after every successful capture.
+    if (navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', () => { refreshMics(); });
+    }
+    if (navigator.permissions && navigator.permissions.query) {
+      navigator.permissions.query({ name: 'microphone' })
+        .then(p => { p.onchange = () => refreshMics(); })
+        .catch(() => { /* not supported everywhere; capture path still refreshes */ });
+    }
+  }
+})();
+
+const MIC_STORE_KEY = 'meeting.micDeviceId';
+
+/**
+ * Rebuild the microphone list.
+ *
+ * The first entry is always "follow the browser default" and its value is the empty
+ * string, which makes the recorder omit `deviceId` entirely. That is the setting the
+ * user controls from the padlock / site settings, and the only one that can never bind
+ * to the wrong physical device. Concrete devices are listed only after permission has
+ * been granted (before that the browser hides their identity).
+ */
+async function refreshMics({ announce = false } = {}) {
+  const sel = $('#micSelect');
+  const mics = await MeetingRecorder.listMicrophones();
+  const saved = sel.value || localStorage.getItem(MIC_STORE_KEY) || '';
+
+  sel.textContent = '';
+  sel.add(new Option(
+    mics.length ? '跟随浏览器默认麦克风'
+                : '跟随浏览器默认（点「会前自检」授权后可切换具体设备）', ''));
+  for (const d of mics) sel.add(new Option(d.label || `麦克风 ${d.id.slice(0, 6)}`, d.id));
+
+  if (saved && mics.some(d => d.id === saved)) sel.value = saved;
+  else { sel.value = ''; if (saved) localStorage.removeItem(MIC_STORE_KEY); }
+  if (announce) recWarn(`麦克风列表已更新（${mics.length} 个可选设备）`, false);
+}
+
+$('#micSelect').addEventListener('change', () => {
+  const v = $('#micSelect').value;
+  if (v) localStorage.setItem(MIC_STORE_KEY, v); else localStorage.removeItem(MIC_STORE_KEY);
+  // A running/previous self-test holds a stream for the *old* device; switching the
+  // dropdown does not re-open it, so say that instead of leaving a stale reading.
+  if ($('#recWarn').querySelector('.warnbox, .errbox')) {
+    recWarn('已切换设备，请重新点「会前自检」确认新设备有声音', false);
+  }
+});
+
+$('#selfTest').addEventListener('click', async () => {
+  $('#selfTest').disabled = true;
+  // The context must exist before any await: the permission prompt and the screen-share
+  // picker can easily take longer than the ~5 s transient activation window, after which
+  // a newly created context stays "suspended" and every analyser reads zero.
+  let preCtx = null;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    preCtx = new AC();
+    if (preCtx.state !== 'running') await preCtx.resume();
+  } catch (_) { preCtx = null; }
+  const status = document.createElement('div');
+  status.className = 'warnbox';
+  status.textContent = '正在自检：请留意扬声器会响一声…';
+  $('#recWarn').appendChild(status);
+  let ctx = null, stream = null, disp = null;
+  try {
+    if (!MeetingRecorder.secureContextOk()) throw new Error('需要 HTTPS 才能自检');
+
+    const sel = $('#micSelect').value;
+    stream = await MeetingRecorder.openMicrophone(sel, {
+      onWarning: (msg) => recWarn(msg, false),
+    });
+
+    // system audio (optional): same flow as the real recording
+    let sysStream = null;
+    if ($('#captureSystem').checked) {
+      try {
+        disp = await navigator.mediaDevices.getDisplayMedia({
+          video: { width: { max: 320 }, height: { max: 240 }, frameRate: { max: 1 } },
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          displaySurface: 'monitor', systemAudio: 'include', monitorTypeSurfaces: 'include',
+        });
+        if (disp.getAudioTracks().length) sysStream = new MediaStream(disp.getAudioTracks());
+      } catch (_) { /* reported below as missing */ }
+    }
+
+    // Reuse the context opened at the top of this handler when possible.
+    ctx = (preCtx && preCtx.state === 'running')
+      ? preCtx
+      : new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state !== 'running') { try { await ctx.resume(); } catch (_) {} }
+    if (ctx.state !== 'running') {
+      throw new Error(`音频引擎没有启动（${ctx.state}）——请再点一次「会前自检」`);
+    }
+    preCtx = null;
+
+    const bufs = { mic: [], system: [] };
+    const taps = { mic: ctx.createMediaStreamSource(stream) };
+    if (sysStream) taps.system = ctx.createMediaStreamSource(sysStream);
+    const mute = ctx.createGain(); mute.gain.value = 0; mute.connect(ctx.destination);
+    const rec = {};
+    for (const [name, src] of Object.entries(taps)) {
+      const an = ctx.createAnalyser(); an.fftSize = 2048;
+      src.connect(an); src.connect(mute);
+      rec[name] = { an, buf: new Float32Array(an.fftSize), peak: 0 };
+    }
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = 1000;
+    gain.gain.value = 0.35;
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    setTimeout(() => { try { osc.stop(); } catch (_) {} }, 1000);
+
+    const t0 = performance.now();
+    await new Promise((resolve) => {
+      const loop = () => {
+        for (const r of Object.values(rec)) {
+          r.an.getFloatTimeDomainData(r.buf);
+          let p = 0;
+          for (let i = 0; i < r.buf.length; i++) p = Math.max(p, Math.abs(r.buf[i]));
+          r.peak = Math.max(r.peak, p);
+        }
+        if (performance.now() - t0 < 2600) requestAnimationFrame(loop); else resolve();
+      };
+      loop();
+    });
+
+    const micPeak = rec.mic ? rec.mic.peak : 0;
+    const sysPeak = rec.system ? rec.system.peak : null;
+    // A successful capture is the moment real device ids become available.
+    await refreshMics();
+    const micInfo = MeetingRecorder.describeMic(stream);
+    const usedLabel = micInfo.label;
+    const chosen = $('#micSelect').value;
+    const openedId = micInfo.deviceId;
+    // If the browser opened something else than what the dropdown says, say it out loud:
+    // Chrome may pin a device in the site settings, in which case the explicit deviceId
+    // can be overridden and the user would otherwise have no way to notice.
+    const mismatch = chosen && openedId && chosen !== openedId;
+    const lines = [
+      `实际使用的麦克风：<b>${usedLabel}</b>` + (mismatch
+        ? ' <span class="tag">（与下拉选择不一致：浏览器站点设置固定了设备，实际以这里为准）</span>'
+        : ''),
+      `麦克风：${micPeak > 0.02 ? '✅ 正常' : '❌ 没有信号'}（峰值 ${micPeak.toFixed(3)}）`,
+      micInfo.forced.length
+        ? `⚠ 该设备仍启用了 ${micInfo.forced.join('、')}，会削弱说话人识别`
+        : '设备处理：回声消除/降噪/自动增益均已关闭 ✅',
+    ];
+    if ($('#captureSystem').checked) {
+      if (sysPeak === null) lines.push('系统声：❌ 未获取到（请重选「整个屏幕」并勾选「共享系统音频」）');
+      else lines.push(`系统声：${sysPeak > 0.02 ? '✅ 正常' : '❌ 全静音（检查默认播放设备、腾讯会议输出是否跟随系统）'}（峰值 ${sysPeak.toFixed(3)}）`);
+    } else {
+      lines.push('系统声：未测试（未勾选远端声音录制）');
+    }
+    status.className = (micPeak > 0.02 && (sysPeak === null || sysPeak > 0.02 || !$('#captureSystem').checked))
+      ? 'warnbox' : 'errbox';
+    let hint = '<br><span class="muted">若系统声全静音：把 Windows 默认播放设备设为会议室扬声器，' +
+      '腾讯会议「扬声器」设为跟随系统默认，并关闭播放设备的「独占模式」。</span>';
+    if (micPeak <= 0.02) {
+      hint = '<br><span class="muted">麦克风没信号的排查顺序：' +
+        '① 上面显示的设备是不是你想用的那支（不是就在下拉里换掉，或点「刷新」）；' +
+        '② 对着麦克风说话并观察「本地」电平条在录音时是否跟着动；' +
+        '③ Windows 设置 → 隐私 → 麦克风，确认「允许桌面应用访问麦克风」已开；' +
+        '④ 检查该设备是否被静音或音量拉到 0。</span>';
+    }
+    status.innerHTML = '<b>自检结果</b><br>' + lines.join('<br>') + hint;
+  } catch (e) {
+    status.className = 'errbox';
+    status.textContent = `自检失败：${e.message}`;
+  } finally {
+    try { if (ctx) await ctx.close(); } catch (_) {}
+    for (const s of [stream, disp]) if (s) s.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+    $('#selfTest').disabled = false;
+  }
+});
+
+$('#recStart').addEventListener('click', async () => {
+  const id = recId();
+  const r = new MeetingRecorder();
+  rec.active = r; rec.id = id;
+  r.onEvent = (type, payload) => {
+    if (type === 'warning') recWarn(payload, false);
+    else if (type === 'info') recWarn(payload, false);
+    else if (type === 'mic-device') {
+      recWarn(`实际录音设备：${payload.label}` +
+              (payload.sampleRate ? `（${payload.sampleRate} Hz，${payload.channelCount || 1} 声道）` : ''), false);
+      // The dropdown may not contain the device that is really open; make that visible.
+      const match = [...$('#micSelect').options].find(o => o.value === payload.deviceId);
+      if (!match) {
+        const opt = document.createElement('option');
+        opt.value = payload.deviceId; opt.textContent = `${payload.label}（系统默认，当前生效）`;
+        $('#micSelect').appendChild(opt);
+        $('#micSelect').value = payload.deviceId;
+      }
+    }
+    else if (type === 'track-ended') recWarn(`${payload === 'mic' ? '麦克风' : '系统声音'}已断开`, true);
+    else if (type === 'system-attached') { $('#sysRow').style.display = 'flex'; }
+    else if (type === 'tick') {
+      $('#recElapsed').textContent = fmtSecs(payload.recordedSec);
+      $('#recStats').textContent =
+        `已确认入库 ${payload.acked} 包 · 发送 ${payload.sent} · 积压 ${payload.pending ?? 0}` +
+        (payload.reconnects ? ` · 重连 ${payload.reconnects} 次` : '') +
+        (payload.dropped ? ` · 丢弃 ${payload.dropped}` : '');
+      const lv = payload.levels || {};
+      if (lv.mic) $('#lvlMic').style.width = Math.min(100, lv.mic.rms * 320) + '%';
+      if (lv.system) $('#lvlSys').style.width = Math.min(100, lv.system.rms * 320) + '%';
+    }
+  };
+
+  $('#recStart').disabled = true;
+  $('#recState').innerHTML = '<span class="rec-dot"></span>正在启动…';
+  try {
+    const info = await r.start({
+      recordingId: id,
+      deviceId: $('#micSelect').value || undefined,
+      captureSystem: $('#captureSystem').checked,
+    });
+    $('#recState').innerHTML = '<span class="rec-dot"></span>录制中（可最小化本页，请勿关闭）';
+    $('#recStop').disabled = false;
+    $('#recStats').textContent = `采样率 ${info.sampleRate} Hz · 重采样 ${info.resamplePath} · 数据写入服务器`;
+    if ($('#captureSystem').checked) $('#sysRow').style.display = 'flex';
+  } catch (e) {
+    recWarn(`无法开始录音：${e.message}`, true);
+    $('#recState').textContent = '';
+    $('#recStart').disabled = false;
+    rec.active = null;
+  }
+});
+
+$('#recStop').addEventListener('click', async () => {
+  if (!rec.active) return;
+  $('#recStop').disabled = true;
+  $('#recState').textContent = '正在收尾并写入磁盘…';
+  const stats = await rec.active.stop();
+  const id = rec.id;
+  rec.active = null;
+
+  try {
+    const res = await fetch(`/v1/recordings/${id}/stop`, { method: 'POST' }).then(r => r.json());
+    const tracks = res.tracks || {};
+    const names = Object.entries(tracks).filter(([, v]) => v).map(([k]) => k === 'mic' ? '本地' : '远端');
+    $('#recState').textContent =
+      `已保存 ${fmtSecs(res.duration_sec || stats.recordedSec)}（${names.join(' + ') || '无有效音轨'}）`;
+    if (names.length) offerTranscribe(id);
+  } catch (e) {
+    recWarn(`收尾失败：${e.message}`, true);
+  }
+  $('#recStart').disabled = false;
+});
+
+function offerTranscribe(id) {
+  const box = document.createElement('div');
+  box.className = 'rec-row';
+  box.innerHTML = `<button id="txNow">用这段录音转写</button>
+    <span class="status" id="txState"></span>`;
+  $('#recWarn').appendChild(box);
+  $('#txNow').addEventListener('click', async () => {
+    $('#txNow').disabled = true;
+    $('#txState').textContent = '已提交，转写中…';
+    const r = await fetch(`/v1/recordings/${id}/transcribe`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ max_speakers: +$('#maxSpeakers').value,
+                             candidate_speakers: $('#candidates').value }),
+    }).then(x => x.json());
+    if (r.detail) { $('#txState').textContent = r.detail; return; }
+    poll(r.job_id, onTranscriptDone);
+    $('#txState').textContent = `正在转写音轨 ${r.track}…`;
+  });
+}
+
+$('#dlMinutes').addEventListener('click', () => download(state.minutes || '', 'minutes.md'));
+
+function download(text, name){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], {type:'text/markdown;charset=utf-8'}));
+  a.download = name; a.click(); URL.revokeObjectURL(a.href);
+}
+</script>
+</body>
+</html>
