@@ -30,7 +30,27 @@ docker push ghcr.io/<org>/qwen-asr-batched:latest
 
 镜像基于官方后端，只 `COPY` 一个 `backend.py`，**增量约 20 KB**，不重复打包 venv。
 
+## 升级策略
+
+上游 `quay.io/go-skynet/local-ai-backends` 的 qwen-asr 后端会更新。我们的做法：
+
+1. `Dockerfile` 里按 **digest 钉死**基础镜像，不会被动漂移
+2. `watch-upstream` workflow 每周检查上游 digest，变了就开 PR
+3. 合并后 `build-asr-backend` 重建镜像
+4. 运维跑 `./install.sh` 把新镜像装进 LocalAI
+
+官方的 `qwen-asr` 后端目录**不在本机保留**，因此 LocalAI 的「后端升级」不会动到我们。
+
 ## 安装到 LocalAI
+
+推荐用脚本（从镜像安装，可重复）：
+
+```bash
+./install.sh                                   # 装 :latest
+IMAGE=ghcr.io/xyonium/meeting-asr-backend:main ./install.sh
+```
+
+手工方式：
 
 LocalAI 的后端就是一个目录（`/backends/<name>/`，内含 `run.sh` + `venv`）。
 两种装法：

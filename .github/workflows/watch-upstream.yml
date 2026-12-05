@@ -1,0 +1,70 @@
+name: watch-upstream
+
+# 上游 (quay.io/go-skynet/local-ai-backends) 的 qwen-asr 后端会更新。
+# 我们在 Dockerfile 里按 digest 钉死，所以不会被动漂移；
+# 这个 workflow 负责发现新 digest 并开 PR，由我们决定什么时候跟进。
+on:
+  schedule:
+    - cron: "17 3 * * 1"   # 每周一 03:17 UTC
+  workflow_dispatch:
+
+env:
+  UPSTREAM_TAG: latest-gpu-nvidia-cuda-12-qwen-asr
+  UPSTREAM_REPO: go-skynet/local-ai-backends
+  DOCKERFILE: localai-asr-backend/Dockerfile
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve upstream digest
+        id: upstream
+        run: |
+          # quay 的 tag 接口按修改时间倒序返回，取第一条即为当前 latest
+          DIGEST=$(curl -fsS "https://quay.io/api/v1/repository/${UPSTREAM_REPO}/tag/?specificTag=${UPSTREAM_TAG}" \
+            | python3 -c "import sys,json; t=json.load(sys.stdin)['tags']; print(t[0]['manifest_digest'])")
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "upstream digest: $DIGEST"
+
+      - name: Compare with pinned digest
+        id: pinned
+        run: |
+          PINNED=$(grep -oE 'sha256:[a-f0-9]{64}' "${DOCKERFILE}" | head -1)
+          echo "digest=$PINNED" >> "$GITHUB_OUTPUT"
+          echo "pinned digest:   $PINNED"
+
+      - name: Bump Dockerfile and open PR
+        if: steps.upstream.outputs.digest != steps.pinned.outputs.digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW: ${{ steps.upstream.outputs.digest }}
+          OLD: ${{ steps.pinned.outputs.digest }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          sed -i "s|${OLD}|${NEW}|" "${DOCKERFILE}"
+          git checkout -b "chore/upstream-qwen-asr-${NEW:7:12}"
+          git add "${DOCKERFILE}"
+          git commit -m "chore: 跟进上游 qwen-asr 后端 ${NEW:0:19}"
+          git push -u origin HEAD
+          gh pr create \
+            --title "chore: 跟进上游 qwen-asr 后端 ${NEW:0:19}" \
+            --body "上游 \`${UPSTREAM_TAG}\` 的 digest 变了。
+
+          - 旧: \`${OLD}\`
+          - 新: \`${NEW}\`
+
+          合并后 \`build-asr-backend\` 会重建镜像。部署前请先在测试环境验证转写结果与当前版本一致。
+
+          上游改动日志：https://quay.io/repository/go-skynet/local-ai-backends?tab=tags" \
+            --base main
+
+      - name: No upstream change
+        if: steps.upstream.outputs.digest == steps.pinned.outputs.digest
+        run: echo "上游没有新版本（${{ steps.pinned.outputs.digest }}），无需操作"
