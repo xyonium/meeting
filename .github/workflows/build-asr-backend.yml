@@ -87,22 +87,6 @@ jobs:
           test "$MARKERS" -ge 3
           diff -q /tmp/backend-in-image.py localai-asr-backend/backend.py
 
-      # 仓库公开后，包可见性不会自动跟随；用 job token 显式设为 public
-      - name: Make package public
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PKG: ${{ env.IMAGE_NAME }}
-        run: |
-          # 包名是仓库名派生的，去掉 owner 前缀
-          NAME="${PKG##*/}"
-          echo "setting ghcr.io package $NAME to public"
-          gh api -X PATCH "/user/packages/container/$NAME" -f visibility=public \
-            --jq '"visibility=\(.visibility)"' || {
-              echo "::warning::could not set package visibility (needs write:packages); set it manually in package settings"
-              exit 0
-            }
-
       # 只改了 20 KB 的 backend.py：必须确认增量层没有把 venv 重新打包
       - name: Check image delta
         if: github.event_name != 'pull_request'
