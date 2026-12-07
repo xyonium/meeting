@@ -10,10 +10,12 @@ Design notes
   transcript is therefore split into overlapping chunks, each chunk produces a
   structured "partial notes" object, and a final pass merges them. This also keeps
   each call cheap enough to run on a shared GPU.
-* **Reasoning models need head-room.** The local Qwen3.8-27B emits a long
-  `reasoning` field before `content`; with a small `max_tokens` the answer is
-  truncated to nothing. The client therefore budgets tokens for thinking and
-  retries once with a larger budget when `content` comes back empty.
+* **Reasoning models waste the whole budget.** Qwen3.x emits a long `reasoning`
+  field before `content`; on a 4,200-character chunk the 4B spent the entire
+  2,048-token budget thinking and returned empty JSON (finish=length). We now
+  send `chat_template_kwargs={"enable_thinking": false}` (verified on both
+  deployed models): the same chunk maps in ~5 s instead of minutes, and the
+  empty-content retry is only a safety net.
 * **Grounded, not creative.** Every prompt forbids inventing content, requires
   `待确认` when the transcript is unclear, and asks action items to quote the
   sentence they were derived from, so a human can verify each one.
@@ -70,15 +72,46 @@ def _load_openai():
 #: Big, slow, high-quality model -- used only for the (few) merge calls.
 BIG_MODEL = "qwen3.8-27b-turbo-fable-cold-fusion-735-882-heretic-uncensored-neo-coder-max-mtp"
 #: Small, fast model -- used for the (many) per-chunk extraction calls.
-SMALL_MODEL = "qwen3.5-4b-claude-4.6-opus-reasoning-distilled"
+SMALL_MODEL = "qwen3.5-4b-artemis"
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _with_v1(url: str) -> str:
+    """Normalise an OpenAI-compatible base URL to end with ``/v1``."""
+    base = url.strip().rstrip("/")
+    if not base:
+        return base
+    return base if base.endswith("/v1") else base + "/v1"
+
+
+def _default_base_url() -> str:
+    """Resolve the OpenAI-compatible endpoint.
+
+    In a container `127.0.0.1` is the container itself, not the host running
+    LocalAI. When `MINUTES_LLM_BASE_URL` is not set we reuse `LOCALAI_BASE_URL`
+    (already configured for ASR) instead of silently falling back to loopback.
+    """
+    explicit = os.environ.get("MINUTES_LLM_BASE_URL", "").strip()
+    if explicit:
+        return _with_v1(explicit)
+    localai = os.environ.get("LOCALAI_BASE_URL", "").strip()
+    if localai:
+        return _with_v1(localai)
+    return "http://127.0.0.1:8080/v1"
 
 
 @dataclass
 class LlmConfig:
-    base_url: str = os.environ.get("MINUTES_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
-    #: Model for per-chunk extraction. Measured on a 4241-char chunk: the 4B needs
-    #: 72 s while the 27B needs ~270 s for comparable JSON quality, so extraction
-    #: runs on the small model and only merging uses the big one.
+    base_url: str = field(default_factory=_default_base_url)
+    #: Model for per-chunk extraction. Measured on a 4,200-char chunk after
+    #: disabling thinking: 4B ~5 s, 27B ~30-60 s, so the small model does the
+    #: many extraction calls and only the merge/finalise pass uses the big one.
     map_model: str = os.environ.get("MINUTES_LLM_MAP_MODEL", SMALL_MODEL)
     #: Model for the merge/reduce passes.
     reduce_model: str = os.environ.get("MINUTES_LLM_REDUCE_MODEL", BIG_MODEL)
@@ -91,6 +124,15 @@ class LlmConfig:
     parallel: int = int(os.environ.get("MINUTES_LLM_PARALLEL", "3"))
     #: Partials merged per reduce call; keeps each request inside the 16k context.
     reduce_group: int = int(os.environ.get("MINUTES_LLM_REDUCE_GROUP", "3"))
+    #: Qwen3.x is a reasoning model: it emits a long `reasoning` field before
+    #: `content`. For structured extraction that is pure cost -- measured on a
+    #: 4,200-char chunk, the 4B burned the whole 2,048-token budget and returned
+    #: empty JSON (finish=length). The flag is forwarded to llama.cpp's Jinja
+    #: template as chat_template_kwargs; both deployed models honour it and the
+    #: same chunk then maps in ~5 s.
+    disable_thinking: bool = field(
+        default_factory=lambda: _env_bool("MINUTES_LLM_DISABLE_THINKING", False)
+    )
     temperature: float = 0.1
 
 
@@ -101,6 +143,9 @@ class MinutesGenerator:
         self.cfg = cfg or LlmConfig()
         self.calls = 0
         self.last_errors: List[str] = []
+        #: Set to False after a server rejects chat_template_kwargs, so we do not
+        #: retry the unsupported field on every chunk of a long meeting.
+        self._supports_chat_template_kwargs = True
 
     # ------------------------------------------------------------------ LLM IO
     def _chat(self, system: str, user: str, model: Optional[str] = None,
@@ -121,21 +166,48 @@ class MinutesGenerator:
                 "max_tokens": budget,
                 "stream": False,
             }
-            req = urllib.request.Request(
-                self.cfg.base_url.rstrip("/") + "/chat/completions",
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    **({"Authorization": f"Bearer {self.cfg.api_key}"} if self.cfg.api_key else {}),
-                },
-            )
-            self.calls += 1
-            try:
-                with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except Exception as exc:
-                self.last_errors.append(f"call failed: {exc}")
-                raise
+            if self.cfg.disable_thinking and self._supports_chat_template_kwargs:
+                # llama.cpp forwards this into the model's Jinja chat template.
+                # Without it, Qwen3.x spends the whole token budget on
+                # `reasoning` and `content` comes back empty.
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+            # A strict OpenAI-compatible server may reject the non-standard
+            # chat_template_kwargs field with 400/422. Strip it and retry once;
+            # otherwise a LocalAI/Ollama -> cloud switch would break every chunk.
+            while True:
+                req = urllib.request.Request(
+                    self.cfg.base_url.rstrip("/") + "/chat/completions",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        **({"Authorization": f"Bearer {self.cfg.api_key}"} if self.cfg.api_key else {}),
+                    },
+                )
+                self.calls += 1
+                try:
+                    with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    break
+                except urllib.error.HTTPError as exc:
+                    if (
+                        "chat_template_kwargs" in payload
+                        and self._supports_chat_template_kwargs
+                        and exc.code in (400, 422)
+                    ):
+                        detail = exc.read().decode("utf-8", "ignore")[:200]
+                        logger.warning(
+                            "Server rejected chat_template_kwargs (HTTP %s: %s); "
+                            "retrying without it", exc.code, detail,
+                        )
+                        self._supports_chat_template_kwargs = False
+                        payload.pop("chat_template_kwargs", None)
+                        continue
+                    self.last_errors.append(f"call failed: {exc}")
+                    raise
+                except Exception as exc:
+                    self.last_errors.append(f"call failed: {exc}")
+                    raise
 
             choice = (data.get("choices") or [{}])[0]
             content = (choice.get("message") or {}).get("content") or ""
@@ -201,13 +273,14 @@ class MinutesGenerator:
         return chunks
 
     # ------------------------------------------------------------------ steps
-    def _map_chunk(self, chunk: str, idx: int, total: int) -> Dict[str, Any]:
+    def _map_chunk(self, chunk: str, idx: int, total: int,
+                   model: Optional[str] = None) -> Dict[str, Any]:
         user = (
             f"下面是会议逐字稿的第 {idx}/{total} 段（可能与其他段重叠，重叠部分请勿重复计入）。\n"
             f"请据此段整理笔记，严格按以下 JSON 结构输出：\n{render_schema()}\n\n"
             f"逐字稿：\n{chunk}"
         )
-        raw = self._chat(SYSTEM_PROMPT, user, model=self.cfg.map_model,
+        raw = self._chat(SYSTEM_PROMPT, user, model=model or self.cfg.map_model,
                          max_tokens=self.cfg.max_tokens_map)
         parsed = self._extract_json(raw)
         if parsed is None:
@@ -300,9 +373,12 @@ class MinutesGenerator:
         # Short meetings do not need the fast extractor: with only one or two chunks
         # the extra quality of the big model costs a minute or two, well worth it.
         # (Measured failure of the 4B on a 3-minute clip: it turned 高分子 into 过敏病.)
+        # Keep this local: mutating self.cfg would make a reused generator run the
+        # *next* long meeting on the 27B for every chunk.
+        extract_model = self.cfg.map_model
         if len(chunks) <= 2 and self.cfg.map_model != self.cfg.reduce_model:
             logger.info("  short transcript -> using the strong model for extraction too")
-            self.cfg.map_model = self.cfg.reduce_model
+            extract_model = self.cfg.reduce_model
 
         cached: Optional[List[Dict[str, Any]]] = None
         if reuse_partials and partials_path and os.path.exists(partials_path):
@@ -319,14 +395,15 @@ class MinutesGenerator:
             parts = cached
             logger.info("  skipped extraction (cached)")
             workers = 0
-        workers = max(1, min(self.cfg.parallel, len(chunks)))
+        else:
+            workers = max(1, min(self.cfg.parallel, len(chunks)))
         done = 0
         if workers == 0:
             pass
         elif workers == 1:
             for i, ch in enumerate(chunks, 1):
                 try:
-                    parts[i - 1] = self._map_chunk(ch, i, len(chunks))
+                    parts[i - 1] = self._map_chunk(ch, i, len(chunks), model=extract_model)
                 except Exception as exc:
                     self.last_errors.append(f"chunk {i}: {exc}")
                 done += 1
@@ -336,7 +413,7 @@ class MinutesGenerator:
 
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {
-                    pool.submit(self._map_chunk, ch, i, len(chunks)): i
+                    pool.submit(self._map_chunk, ch, i, len(chunks), extract_model): i
                     for i, ch in enumerate(chunks, 1)
                 }
                 for fut in as_completed(futures):

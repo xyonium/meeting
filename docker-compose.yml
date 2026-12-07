@@ -13,6 +13,16 @@ services:
       - LOCALAI_BASE_URL=http://172.17.0.1:8080
       - LOCALAI_ASR_MODEL=qwen3-asr-batched
       - LOCALAI_ASR_CONCURRENCY=8
+      # 纪要 LLM 也走同一个 LocalAI。容器内 127.0.0.1 指向容器自身，必须用
+      # 宿主机网桥地址；否则页面会报「本地大模型不可达」，纪要生成必然失败。
+      - MINUTES_LLM_BASE_URL=http://172.17.0.1:8080/v1
+      - MINUTES_LLM_MAP_MODEL=qwen3.5-4b-artemis
+      - MINUTES_LLM_REDUCE_MODEL=qwen3.8-27b-turbo-fable-cold-fusion-735-882-heretic-uncensored-neo-coder-max-mtp
+      # Qwen3.x 默认先输出长篇 reasoning；关掉后同样一块 4200 字从 5 分钟降到 5 秒，
+      # 且不会再出现 max_tokens 被思考吃光、content 为空
+      - MINUTES_LLM_DISABLE_THINKING=1
+      # 27B 冷启动要先加载权重，600s 会在首轮超时
+      - MINUTES_LLM_TIMEOUT=1200
       # 仅 ASR_BACKEND=local 时需要
       - QWEN_ASR_MODEL_PATH=/models/qwen3-asr-1.7b
       - VOICEPRINT_STORE_PATH=/data/voiceprints.json

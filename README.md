@@ -41,6 +41,11 @@
 | `ASR_DEVICE` | `cuda:0` | 分离/声纹所在设备 |
 | `QWEN_ASR_MODEL_PATH` | `/models/qwen3-asr-1.7b` | 本地模式的权重路径 |
 | `VOICEPRINT_STORE_PATH` | `/data/voiceprints.json` | 声纹库 |
+| `MINUTES_LLM_BASE_URL` | 由 `LOCALAI_BASE_URL` 推导（自动补 `/v1`） | 纪要 LLM 地址；容器里**不能**用 `127.0.0.1` |
+| `MINUTES_LLM_MAP_MODEL` | `qwen3.5-4b-artemis` | 分段整理；关思考后实测 ~5 s/块 |
+| `MINUTES_LLM_REDUCE_MODEL` | `qwen3.8-27b-…-mtp` | 写概览/润色 |
+| `MINUTES_LLM_DISABLE_THINKING` | `0` | `1` 时发 `chat_template_kwargs.enable_thinking=false`；实测 4B 一块 5 分钟 → 5 秒 |
+| `MINUTES_LLM_TIMEOUT` | `600` | 单次 LLM 超时；27B 冷启动建议 `1200` |
 
 ## 语言参数
 
