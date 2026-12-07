@@ -1,6 +1,6 @@
 # 官方 qwen-asr 后端（cuda12, v5.1.1），按 digest 固定
 # 只 COPY 一个 backend.py，增量约 20 KB；venv / run.sh / lib 全部复用基础镜像层
-FROM quay.io/go-skynet/local-ai-backends@sha256:87ddb38678a704cb2014b37247e3c75226e12175a6f45b45a548f11cf0cb3534
+FROM quay.io/go-skynet/local-ai-backends@sha256:9fd69932a282674570f6a6a870463c5fdf8b83e4719724f65e80ccb8291c421b
 
 LABEL org.opencontainers.image.title="qwen-asr-batched"
 LABEL org.opencontainers.image.description="Qwen3-ASR LocalAI backend with silence-aware chunking and batched inference"
