@@ -11,12 +11,13 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import (FastAPI, File, Form, HTTPException, UploadFile, WebSocket,
                      WebSocketDisconnect)
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from app.identity import (NextcloudResolver, SpeakerIdentityStore, apply_assignments)
 from app.jobs import registry
@@ -35,6 +36,18 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Meeting Diarization & Chinese ASR Service", version="0.1.0")
 
+
+class ArchiveRequest(BaseModel):
+    """Validated body for /v1/web/archive (FastAPI returns 422 on bad types)."""
+
+    markdown: str
+    title: str = "会议纪要"
+    department: str
+    transcript: Optional[str] = None
+    meta: Optional[Dict[str, Any]] = None
+    push_talk: bool = True
+
+
 #: Optional shared token. When set, every /v1 endpoint except health needs
 #: `Authorization: Bearer <token>` (or `X-API-Token`). The UI asks once and
 #: keeps it in localStorage. Empty = no auth (current internal deployment).
@@ -50,7 +63,7 @@ async def _token_auth(request, call_next):
             auth = (request.headers.get("authorization") or "").strip()
             if auth.lower().startswith("bearer "):
                 supplied = auth[7:].strip()
-        if not hmac.compare_digest(supplied, API_TOKEN):
+        if not hmac.compare_digest(supplied.encode("utf-8"), API_TOKEN.encode("utf-8")):
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
     return await call_next(request)
 
@@ -680,15 +693,15 @@ def web_minutes(payload: dict):
 
 
 @app.post("/v1/web/archive")
-def web_archive(payload: dict):
+def web_archive(payload: ArchiveRequest):
     """Archive the generated minutes (and optional transcript) to Nextcloud.
 
     Synchronous: the files are small and the Talk push is a single request. A
     failed archive returns 502 with the Nextcloud error, never a fake success.
     """
-    markdown = (payload.get("markdown") or "").strip()
-    title = (payload.get("title") or "会议纪要").strip()
-    department = (payload.get("department") or "").strip()
+    markdown = (payload.markdown or "").strip()
+    title = (payload.title or "会议纪要").strip()
+    department = (payload.department or "").strip()
     if not markdown:
         raise HTTPException(status_code=400, detail="markdown is required")
     if not department:
@@ -698,14 +711,18 @@ def web_archive(payload: dict):
         archiver = get_archiver()
         if not archiver.enabled:
             raise HTTPException(status_code=503, detail="Nextcloud 未配置（NEXTCLOUD_* 环境变量）")
+        if department not in {d["name"] for d in archiver.departments()}:
+            raise HTTPException(status_code=400, detail=f"未知部门：{department}")
         return archiver.archive(
             markdown=markdown,
             title=title,
             department=department,
-            transcript=payload.get("transcript"),
-            meta=payload.get("meta"),
-            push_talk=bool(payload.get("push_talk", True)),
+            transcript=payload.transcript,
+            meta=payload.meta,
+            push_talk=payload.push_talk,
         )
+    except HTTPException:
+        raise
     except NextcloudError as exc:
         logger.warning("Nextcloud archive failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc

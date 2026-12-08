@@ -213,20 +213,36 @@
 <script>
 const $ = s => document.querySelector(s);
 
-// Optional shared token: add it to every /v1 request. On 401, ask once and reload.
+// Optional shared token: add it to every /v1 request. On 401, ask once, retry
+// the same request in place (no reload, so generated minutes are not lost).
 (() => {
   const nativeFetch = window.fetch.bind(window);
-  window.fetch = async (url, opts = {}) => {
-    const token = localStorage.getItem('meeting_api_token');
-    const isApi = String(url).startsWith('/v1/');
-    if (token && isApi) {
-      opts = { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } };
+  let authPromptDone = false;
+  let tokenPromise = null;
+
+  function askToken() {
+    if (!tokenPromise) {
+      tokenPromise = Promise.resolve(prompt('需要 API Token（向管理员索取）')).then(t => {
+        tokenPromise = null;
+        const v = (t || '').trim();
+        if (v) { localStorage.setItem('meeting_api_token', v); return true; }
+        return false;
+      });
     }
-    const res = await nativeFetch(url, opts);
-    if (res.status === 401 && isApi && !sessionStorage.getItem('token_prompted')) {
-      sessionStorage.setItem('token_prompted', '1');
-      const t = prompt('需要 API Token（向管理员索取）');
-      if (t) { localStorage.setItem('meeting_api_token', t.trim()); location.reload(); }
+    return tokenPromise;
+  }
+
+  window.fetch = async (url, opts = {}) => {
+    const isApi = String(url).startsWith('/v1/');
+    const token = localStorage.getItem('meeting_api_token');
+    const headers = new Headers(opts.headers || {});
+    if (token && isApi) headers.set('Authorization', `Bearer ${token}`);
+    const res = await nativeFetch(url, { ...opts, headers });
+    if (res.status === 401 && isApi && !opts.__authRetry && !authPromptDone) {
+      authPromptDone = true;
+      if (await askToken()) {
+        return window.fetch(url, { ...opts, __authRetry: true });
+      }
     }
     return res;
   };
@@ -437,10 +453,13 @@ $('#applyWordsBtn').addEventListener('click', () => {
 async function loadArchiveDepartments(){
   try{
     const r = await fetch('/v1/archive/departments');
-    const d = await r.json();
+    let d;
+    try { d = await r.json(); } catch { throw new Error(`HTTP ${r.status}`); }
     if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
     if (!d.enabled){
-      $('#archiveMsg').textContent = 'Nextcloud 未配置（NEXTCLOUD_* 环境变量）';
+      $('#archiveMsg').textContent = d.error
+        ? `归档未启用：${d.error}`
+        : 'Nextcloud 未配置（NEXTCLOUD_* 环境变量）';
       return;
     }
     const sel = $('#archiveDept');
@@ -462,6 +481,7 @@ $('#archiveBtn').addEventListener('click', async () => {
   if (!dept){ $('#archiveMsg').textContent = '请选择部门'; return; }
   $('#archiveBtn').disabled = true;
   $('#archiveMsg').textContent = '归档中…';
+  $('#archiveMsg').style.color = '';
   $('#archiveResult').textContent = '';
   try{
     const r = await fetch('/v1/web/archive', {
@@ -474,8 +494,10 @@ $('#archiveBtn').addEventListener('click', async () => {
         meta: { job_id: state.jobId, turns: state.turns.length }
       })
     });
-    const d = await r.json();
+    let d;
+    try { d = await r.json(); } catch { throw new Error(`HTTP ${r.status}`); }
     if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+    if (!/^https?:\/\//i.test(d.url || '')) throw new Error('归档返回了非法链接');
     $('#archiveMsg').textContent = '已归档';
     const a = document.createElement('a');
     a.href = d.url; a.target = '_blank'; a.rel = 'noopener';
@@ -488,7 +510,8 @@ $('#archiveBtn').addEventListener('click', async () => {
     $('#archiveResult').appendChild(a);
     $('#archiveResult').appendChild(info);
   }catch(e){
-    $('#archiveMsg').innerHTML = `<span class="err">失败：${e.message}</span>`;
+    $('#archiveMsg').textContent = '失败：' + e.message;
+    $('#archiveMsg').style.color = 'var(--err)';
   }finally{
     $('#archiveBtn').disabled = false;
   }

@@ -62,6 +62,7 @@ MEETING_API_TOKEN=<可选；设置后 /v1/* 需要 Bearer token>
 - `talk_room`：可选，默认用 `NEXTCLOUD_TALK_ROOM`；为空则只归档、不推送。
 
 部门目录和共享在**第一次归档时自动创建**，不需要手工建。
+修改 `departments.json` 或 `nextcloud.env` 后要重启 `meeting-ui`（配置是进程内单例）。
 
 ### 3. Talk 房间
 

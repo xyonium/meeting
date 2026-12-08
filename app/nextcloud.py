@@ -82,7 +82,7 @@ def _sanitize_name(value: str, *, max_len: int | None = None, fallback: str = ""
     cleaned = _FORBIDDEN_NAME_CHARS_RE.sub("", value or "")
     while ".." in cleaned:
         cleaned = cleaned.replace("..", "")
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip().strip(".")
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(" .")
     if max_len is not None and len(cleaned) > max_len:
         cleaned = cleaned[:max_len].strip().strip(".")
     if not cleaned:
@@ -182,7 +182,9 @@ class NextcloudArchiver:
             self.verify_tls = _parse_bool_env(os.getenv("NEXTCLOUD_VERIFY_TLS"), True)
 
         self._ssl_context = None if self.verify_tls else ssl._create_unverified_context()
-        self._departments = self._load_departments(departments)
+        # Do not require departments.json when Nextcloud itself is not
+        # configured; the feature is simply disabled in that case.
+        self._departments = self._load_departments(departments) if self.enabled else {}
 
     @property
     def enabled(self) -> bool:
@@ -242,13 +244,30 @@ class NextcloudArchiver:
                     f"Department '{clean_name}' has an invalid folder name after sanitization"
                 )
 
-            talk_room = str(cfg.get("talk_room") or self.default_talk_room or "").strip()
+            # Explicit "" means "do not push"; only a missing key falls back
+            # to the deployment default. Otherwise a department could leak its
+            # minutes into the default/test room.
+            if "talk_room" in cfg:
+                talk_room = str(cfg.get("talk_room") or "").strip()
+            else:
+                talk_room = (self.default_talk_room or "").strip()
             parsed[clean_name] = DepartmentConfig(
                 name=clean_name,
                 group=group,
                 folder=clean_folder,
                 talk_room=talk_room,
             )
+
+        # Two departments mapping to the same folder would share both groups
+        # into one directory and leak minutes across departments.
+        seen_folders: dict[str, str] = {}
+        for name, cfg in parsed.items():
+            if cfg.folder in seen_folders:
+                raise NextcloudError(
+                    f"Departments '{seen_folders[cfg.folder]}' and '{name}' share folder "
+                    f"'{cfg.folder}'; each department needs a unique folder"
+                )
+            seen_folders[cfg.folder] = name
         return parsed
 
     def departments(self) -> list[dict[str, str]]:
@@ -379,18 +398,45 @@ class NextcloudArchiver:
             ) from exc
 
         ocs = payload.get("ocs") if isinstance(payload, dict) else None
-        meta = ocs.get("meta") if isinstance(ocs, dict) else None
-        if isinstance(meta, dict):
-            ocs_status = meta.get("statuscode")
-            if ocs_status is not None and int(ocs_status) not in (100, 200, 201):
-                msg = meta.get("message") or meta.get("status") or "OCS error"
-                raise NextcloudError(
-                    f"Nextcloud OCS {method} {ocs_path} error {ocs_status}: {msg}",
-                    method=method,
-                    path=ocs_path,
-                    status=int(ocs_status),
-                    body=str(msg),
-                )
+        if not isinstance(ocs, dict):
+            raise NextcloudError(
+                f"Nextcloud {method} {ocs_path} returned a non-OCS JSON envelope",
+                method=method,
+                path=ocs_path,
+                status=status,
+                body=_short_body(raw),
+            )
+        meta = ocs.get("meta")
+        if not isinstance(meta, dict):
+            raise NextcloudError(
+                f"Nextcloud {method} {ocs_path} is missing ocs.meta",
+                method=method,
+                path=ocs_path,
+                status=status,
+                body=_short_body(raw),
+            )
+        ocs_status = meta.get("statuscode")
+        if ocs_status is None:
+            raise NextcloudError(
+                f"Nextcloud {method} {ocs_path} is missing ocs.meta.statuscode",
+                method=method,
+                path=ocs_path,
+                status=status,
+                body=_short_body(raw),
+            )
+        try:
+            ocs_code = int(ocs_status)
+        except (TypeError, ValueError):
+            ocs_code = -1
+        if ocs_code not in (100, 200, 201):
+            msg = meta.get("message") or meta.get("status") or "OCS error"
+            raise NextcloudError(
+                f"Nextcloud OCS {method} {ocs_path} error {ocs_status}: {msg}",
+                method=method,
+                path=ocs_path,
+                status=ocs_code,
+                body=str(msg),
+            )
         return payload
 
     def _ensure_group_share(self, folder: str, group: str) -> dict[str, Any]:
@@ -427,21 +473,53 @@ class NextcloudArchiver:
                         "share_id": share_id,
                     }
 
-        created = self._ocs_request(
-            "POST",
-            "/ocs/v2.php/apps/files_sharing/api/v1/shares",
-            form_data={
-                "path": share_path,
-                "shareType": 1,
-                "shareWith": group,
-                "permissions": 1,
-            },
-        )
-        data = created.get("ocs", {}).get("data") or {}
+        try:
+            created = self._ocs_request(
+                "POST",
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                form_data={
+                    "path": share_path,
+                    "shareType": 1,
+                    "shareWith": group,
+                    "permissions": 1,
+                },
+            )
+        except NextcloudError as exc:
+            # Two concurrent first-archives can both see an empty share list
+            # and race to create the same group share. Nextcloud rejects the
+            # loser with 403/409; re-read and reuse the winner.
+            if exc.status not in (403, 409):
+                raise
+            again = self._ocs_request(
+                "GET",
+                f"/ocs/v2.php/apps/files_sharing/api/v1/shares?{query}",
+            )
+            for item in again.get("ocs", {}).get("data") or []:
+                if (
+                    isinstance(item, dict)
+                    and item.get("share_type") == 1
+                    and item.get("share_with") == group
+                ):
+                    return {
+                        "group": group,
+                        "created": False,
+                        "updated": False,
+                        "share_id": item.get("id"),
+                    }
+            raise
+
+        data = created.get("ocs", {}).get("data")
+        if not isinstance(data, dict) or not data.get("id"):
+            raise NextcloudError(
+                f"Nextcloud did not return a share id for /{folder} -> {group}",
+                method="POST",
+                path="/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                status=200,
+            )
         return {
             "group": group,
             "created": True,
-            "share_id": data.get("id") if isinstance(data, dict) else None,
+            "share_id": data.get("id"),
         }
 
     def _post_talk(
@@ -466,9 +544,15 @@ class NextcloudArchiver:
             f"/ocs/v2.php/apps/spreed/api/v1/chat/{room_enc}",
             form_data={"message": message},
         )
-        data = resp.get("ocs", {}).get("data") or {}
-        message_id = data.get("id") if isinstance(data, dict) else None
-        return {"ok": True, "room": room, "message_id": message_id}
+        data = resp.get("ocs", {}).get("data")
+        if not isinstance(data, dict) or data.get("id") is None:
+            raise NextcloudError(
+                f"Talk room {room} accepted the request but returned no message id",
+                method="POST",
+                path=f"/ocs/v2.php/apps/spreed/api/v1/chat/{room}",
+                status=200,
+            )
+        return {"ok": True, "room": room, "message_id": data.get("id")}
 
     def archive(
         self,
@@ -488,6 +572,8 @@ class NextcloudArchiver:
         # meeting on the previous day.
         try:
             tz_offset = float(os.getenv("ARCHIVE_TZ_OFFSET_HOURS", "8"))
+            if not (-12.0 <= tz_offset <= 14.0):
+                raise ValueError("out of range")
         except ValueError:
             tz_offset = 8.0
         now = datetime.now(timezone(timedelta(hours=tz_offset)))
@@ -498,11 +584,20 @@ class NextcloudArchiver:
         self._mkcol(dept_cfg.folder)
         share_info = self._ensure_group_share(dept_cfg.folder, dept_cfg.group)
 
-        # 2. Create unique meeting subfolder.
-        meeting_dir = f"{date_prefix}-{safe_title}"
+        # 2. Create unique meeting subfolder. Never PUT into a directory that
+        # already exists: two same-title archives would overwrite each other.
+        base_dir = f"{date_prefix}-{safe_title}"
+        meeting_dir = base_dir
         if not self._mkcol(f"{dept_cfg.folder}/{meeting_dir}"):
-            meeting_dir = f"{meeting_dir}-{now.strftime('%H%M%S')}"
-            self._mkcol(f"{dept_cfg.folder}/{meeting_dir}")
+            for attempt in range(1, 50):
+                candidate = f"{base_dir}-{now.strftime('%H%M%S')}-{attempt}"
+                if self._mkcol(f"{dept_cfg.folder}/{candidate}"):
+                    meeting_dir = candidate
+                    break
+            else:
+                raise NextcloudError(
+                    f"Could not create a unique meeting folder under /{dept_cfg.folder}"
+                )
 
         folder_rel = f"{dept_cfg.folder}/{meeting_dir}"
 
@@ -548,7 +643,7 @@ class NextcloudArchiver:
             try:
                 talk_info = self._post_talk(
                     room=dept_cfg.talk_room,
-                    title=title,
+                    title=safe_title,
                     department=department,
                     markdown=markdown,
                     url=url,
