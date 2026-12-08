@@ -72,6 +72,7 @@
   <span class="hint">本机 ASR + 本地大模型 · 数据不出内网</span>
   <span class="sp"></span>
   <span class="hint" id="health"></span>
+  <a href="#" class="hint" id="tokenLink" title="设置 API Token">API Token</a>
 </header>
 
 <main>
@@ -194,11 +195,53 @@
     </div>
     <pre id="minutesOut"></pre>
   </section>
+
+  <!-- 4. 归档 -->
+  <section class="card" id="archiveCard" style="display:none">
+    <h2>4 · 归档到 Nextcloud</h2>
+    <div class="row" style="margin-bottom:10px">
+      <span class="muted">部门：</span>
+      <select id="archiveDept" style="width:260px"></select>
+      <button id="archiveBtn">归档并推送 Talk</button>
+      <span class="status" id="archiveMsg"></span>
+    </div>
+    <div id="archiveResult" class="status"></div>
+  </section>
 </main>
 
 <script src="/ui/recorder.js"></script>
 <script>
 const $ = s => document.querySelector(s);
+
+// Optional shared token: add it to every /v1 request. On 401, ask once and reload.
+(() => {
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async (url, opts = {}) => {
+    const token = localStorage.getItem('meeting_api_token');
+    const isApi = String(url).startsWith('/v1/');
+    if (token && isApi) {
+      opts = { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } };
+    }
+    const res = await nativeFetch(url, opts);
+    if (res.status === 401 && isApi && !sessionStorage.getItem('token_prompted')) {
+      sessionStorage.setItem('token_prompted', '1');
+      const t = prompt('需要 API Token（向管理员索取）');
+      if (t) { localStorage.setItem('meeting_api_token', t.trim()); location.reload(); }
+    }
+    return res;
+  };
+})();
+
+$('#tokenLink').addEventListener('click', e => {
+  e.preventDefault();
+  const cur = localStorage.getItem('meeting_api_token') || '';
+  const t = prompt('API Token（留空则清除）', cur);
+  if (t === null) return;
+  if (t.trim()) localStorage.setItem('meeting_api_token', t.trim());
+  else localStorage.removeItem('meeting_api_token');
+  location.reload();
+});
+
 const state = { jobId:null, result:null, turns:[], assignments:{}, names:{}, candidates:[] };
 
 fetch('/v1/web/llm-check').then(r=>r.json()).then(d=>{
@@ -390,7 +433,69 @@ $('#applyWordsBtn').addEventListener('click', () => {
   $('#candidates2').innerHTML += `<div class="muted" style="font-size:12px">已写入词表，下次自动生效</div>`;
 });
 
+// ---------- Nextcloud archive ----------
+async function loadArchiveDepartments(){
+  try{
+    const r = await fetch('/v1/archive/departments');
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+    if (!d.enabled){
+      $('#archiveMsg').textContent = 'Nextcloud 未配置（NEXTCLOUD_* 环境变量）';
+      return;
+    }
+    const sel = $('#archiveDept');
+    sel.innerHTML = '';
+    (d.departments || []).forEach(x => {
+      const o = document.createElement('option');
+      o.value = x.name;
+      o.textContent = `${x.name}（${x.group}）`;
+      sel.appendChild(o);
+    });
+    if (!(d.departments || []).length) $('#archiveMsg').textContent = '没有可用部门配置';
+  }catch(e){ $('#archiveMsg').textContent = '读取部门失败：' + e.message; }
+}
+loadArchiveDepartments();
+
+$('#archiveBtn').addEventListener('click', async () => {
+  if (!state.minutes){ $('#archiveMsg').textContent = '先生成纪要'; return; }
+  const dept = $('#archiveDept').value;
+  if (!dept){ $('#archiveMsg').textContent = '请选择部门'; return; }
+  $('#archiveBtn').disabled = true;
+  $('#archiveMsg').textContent = '归档中…';
+  $('#archiveResult').textContent = '';
+  try{
+    const r = await fetch('/v1/web/archive', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        markdown: state.minutes,
+        transcript: buildMarkdown(),
+        title: $('#meetingTitle').value || '会议纪要',
+        department: dept,
+        meta: { job_id: state.jobId, turns: state.turns.length }
+      })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+    $('#archiveMsg').textContent = '已归档';
+    const a = document.createElement('a');
+    a.href = d.url; a.target = '_blank'; a.rel = 'noopener';
+    a.textContent = '打开 Nextcloud 文件夹';
+    const info = document.createElement('div');
+    info.className = 'status';
+    const talk = d.talk || {};
+    info.textContent = `${d.share && d.share.created ? '已创建部门共享' : '部门共享已存在'} · Talk: ` +
+      (talk.ok ? '已推送' : (talk.reason || talk.error || '未推送'));
+    $('#archiveResult').appendChild(a);
+    $('#archiveResult').appendChild(info);
+  }catch(e){
+    $('#archiveMsg').innerHTML = `<span class="err">失败：${e.message}</span>`;
+  }finally{
+    $('#archiveBtn').disabled = false;
+  }
+});
+
 // ---------- minutes ----------
+
 function buildMarkdown(){
   const head = `# 会议逐字稿\n\n`;
   return head + state.turns.map(t =>
@@ -428,6 +533,7 @@ async function pollMinutes(jobId){
       const res = full.result;
       state.minutes = res.markdown;
       $('#minutesCard').style.display = 'block';
+      $('#archiveCard').style.display = 'block';
       $('#minutesOut').textContent = res.markdown;
       $('#minutesStats').textContent =
         `分段 ${res.chunks} · 调用 ${res.llm_calls} 次 · 用时 ${res.elapsed_sec}s` +

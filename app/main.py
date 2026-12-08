@@ -1,6 +1,7 @@
 """FastAPI service for KServe / Docker deployment: Meeting Diarization + ASR + Voiceprint Store."""
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.identity import (NextcloudResolver, SpeakerIdentityStore, apply_assignments)
 from app.jobs import registry
+from app.nextcloud import NextcloudArchiver, NextcloudError
 from app.recorder import (BYTES_PER_SECOND, DualTrackSink, HEADER_SIZE, PACKET_SIZE,
                           recover_partial_files)
 from app.pipeline import MeetingPipeline, extract_wav
@@ -33,8 +35,35 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Meeting Diarization & Chinese ASR Service", version="0.1.0")
 
+#: Optional shared token. When set, every /v1 endpoint except health needs
+#: `Authorization: Bearer <token>` (or `X-API-Token`). The UI asks once and
+#: keeps it in localStorage. Empty = no auth (current internal deployment).
+API_TOKEN = os.environ.get("MEETING_API_TOKEN", "").strip()
+_PUBLIC_PATHS = {"/health", "/v1/health", "/v1/auth-check"}
+
+
+@app.middleware("http")
+async def _token_auth(request, call_next):
+    if API_TOKEN and request.url.path.startswith("/v1/") and request.url.path not in _PUBLIC_PATHS:
+        supplied = (request.headers.get("x-api-token") or "").strip()
+        if not supplied:
+            auth = (request.headers.get("authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        if not hmac.compare_digest(supplied, API_TOKEN):
+            return JSONResponse({"detail": "unauthorized"}, status_code=401)
+    return await call_next(request)
+
+
+@app.get("/v1/auth-check")
+def auth_check():
+    """Unauthenticated: lets the UI decide whether to ask for a token."""
+    return {"auth_required": bool(API_TOKEN)}
+
+
 _pipeline: Optional[MeetingPipeline] = None
 _identity_store: Optional[SpeakerIdentityStore] = None
+_archiver: Optional[NextcloudArchiver] = None
 
 
 def get_identity_store() -> SpeakerIdentityStore:
@@ -63,10 +92,34 @@ def get_pipeline() -> MeetingPipeline:
     return _pipeline
 
 
+def get_archiver() -> NextcloudArchiver:
+    """Nextcloud archiver; configuration is read lazily so the service still
+    starts when Nextcloud is not configured."""
+    global _archiver
+    if _archiver is None:
+        _archiver = NextcloudArchiver()
+    return _archiver
+
+
 @app.get("/health")
 @app.get("/v1/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/v1/archive/departments")
+def archive_departments():
+    """Departments that can be archived, plus whether Nextcloud is configured."""
+    try:
+        archiver = get_archiver()
+        return {
+            "enabled": archiver.enabled,
+            "departments": archiver.departments() if archiver.enabled else [],
+        }
+    except NextcloudError as exc:
+        # A bad departments.json must show up as "not configured", not a 500.
+        logger.warning("Nextcloud archive config error: %s", exc)
+        return {"enabled": False, "departments": [], "error": str(exc)}
 
 
 @app.get("/v1/models")
@@ -259,7 +312,7 @@ def create_recording(payload: dict = None):
 
 
 @app.websocket("/ws/record/{rec_id}/dual")
-async def ws_record_dual(ws: WebSocket, rec_id: str):
+async def ws_record_dual(ws: WebSocket, rec_id: str, token: str = ""):
     """Receive dual-track packets: header(magic,seq,mask,reserved) + mic PCM + system PCM.
 
     One socket for both tracks is the whole point: the client builds both PCM streams
@@ -267,6 +320,10 @@ async def ws_record_dual(ws: WebSocket, rec_id: str):
     construction. Two separate sockets would drift by seconds at the start (the screen
     share dialog is human-paced) and by ~1 s over 90 minutes (two crystals).
     """
+    if API_TOKEN and not hmac.compare_digest(token, API_TOKEN):
+        await ws.close(code=4401)
+        return
+
     try:
         rec_id = _safe_id(rec_id)
     except HTTPException:
@@ -620,6 +677,38 @@ def web_minutes(payload: dict):
 
     registry.run(job, _run)
     return {"job_id": job.id, "status": job.status}
+
+
+@app.post("/v1/web/archive")
+def web_archive(payload: dict):
+    """Archive the generated minutes (and optional transcript) to Nextcloud.
+
+    Synchronous: the files are small and the Talk push is a single request. A
+    failed archive returns 502 with the Nextcloud error, never a fake success.
+    """
+    markdown = (payload.get("markdown") or "").strip()
+    title = (payload.get("title") or "会议纪要").strip()
+    department = (payload.get("department") or "").strip()
+    if not markdown:
+        raise HTTPException(status_code=400, detail="markdown is required")
+    if not department:
+        raise HTTPException(status_code=400, detail="department is required")
+
+    try:
+        archiver = get_archiver()
+        if not archiver.enabled:
+            raise HTTPException(status_code=503, detail="Nextcloud 未配置（NEXTCLOUD_* 环境变量）")
+        return archiver.archive(
+            markdown=markdown,
+            title=title,
+            department=department,
+            transcript=payload.get("transcript"),
+            meta=payload.get("meta"),
+            push_talk=bool(payload.get("push_talk", True)),
+        )
+    except NextcloudError as exc:
+        logger.warning("Nextcloud archive failed: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/v1/jobs/{job_id}")

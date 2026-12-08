@@ -46,6 +46,11 @@
 | `MINUTES_LLM_REDUCE_MODEL` | `qwen3.8-27b-…-mtp` | 写概览/润色 |
 | `MINUTES_LLM_DISABLE_THINKING` | `0` | `1` 时发 `chat_template_kwargs.enable_thinking=false`；实测 4B 一块 5 分钟 → 5 秒 |
 | `MINUTES_LLM_TIMEOUT` | `600` | 单次 LLM 超时；27B 冷启动建议 `1200` |
+| `NEXTCLOUD_BASE_URL` | — | Nextcloud 地址；配置后启用纪要归档 |
+| `NEXTCLOUD_USER` / `NEXTCLOUD_APP_PASSWORD` | — | 归档服务账号（当前 `meeting-bot`） |
+| `NEXTCLOUD_DEPARTMENTS_FILE` | `/data/departments.json` | 部门 → 组 / 目录 / Talk 房间映射 |
+| `NEXTCLOUD_TALK_ROOM` | — | 默认 Talk 房间 token |
+| `MEETING_API_TOKEN` | — | 设置后 `/v1/*` 需要 `Authorization: Bearer` |
 
 ## 语言参数
 
@@ -62,6 +67,11 @@
 - 镜像基于官方 digest，增量约 8 KB
 
 详见 [localai-asr-backend/README.md](localai-asr-backend/README.md)。
+
+## Nextcloud 归档
+
+纪要生成后可一键归档到 Nextcloud，按部门做只读共享并推送 Talk。配置、目录结构和
+认证说明见 [NEXTCLOUD.md](NEXTCLOUD.md)。
 
 ## 构建
 

@@ -325,7 +325,8 @@ class MeetingRecorder {
 
   // --------------------------------------------------------------- transport
   async _connectWs(base) {
-    const url = `${base}/ws/record/${this.recordingId}/dual`;
+    const token = localStorage.getItem('meeting_api_token') || '';
+    const url = `${base}/ws/record/${this.recordingId}/dual` + (token ? `?token=${encodeURIComponent(token)}` : '');
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
