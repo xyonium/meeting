@@ -95,19 +95,10 @@ def main() -> int:
         print("FAIL: NC_BOT_USER or NC_BOT_PASS missing in /tmp/nc_bot.env")
         return 1
 
-    departments = {
-        "测试部门": {
-            "group": "admin",
-            "folder": "测试部门",
-            "talk_room": "9bcrcv4n",
-        }
-    }
-
     archiver = NextcloudArchiver(
         base_url=BASE_URL,
         username=user,
         password=password,
-        departments=departments,
     )
     if not archiver.enabled:
         print("FAIL: NextcloudArchiver.enabled is False")
@@ -122,39 +113,48 @@ def main() -> int:
     )
     test_transcript = "发言人A: 大家好，开始归档联调测试。\n发言人B: 收到，确认测试结果。\n"
 
-    result = archiver.archive(
+    rooms = archiver.rooms()
+    target = next((r for r in rooms if r["token"] == "9bcrcv4n"), None)
+    if target is None:
+        print("FAIL: bot is not a participant of Talk room 9bcrcv4n")
+        print("rooms:", rooms)
+        return 1
+
+    result = archiver.archive_room(
+        room_token="9bcrcv4n",
         markdown=test_md,
         title="归档联调测试",
-        department="测试部门",
         transcript=test_transcript,
         meta={"source": "test_nextcloud.py"},
         push_talk=True,
     )
 
     folder = result["folder"]
+    room_folder = result["room"]["folder"]
     minutes_rel = f"{folder.lstrip('/')}/minutes.md"
 
     checks: list[tuple[str, bool, str]] = []
 
-    # 1. Department folder exists via WebDAV PROPFIND
-    propfind_status = verify_webdav_propfind(user, password, "测试部门")
-    checks.append(("department_folder_exists", propfind_status in (200, 207), f"HTTP {propfind_status}"))
+    # 1. Room folder exists via WebDAV PROPFIND
+    propfind_status = verify_webdav_propfind(user, password, room_folder)
+    checks.append(("room_folder_exists", propfind_status in (200, 207), f"HTTP {propfind_status}"))
 
     # 2. minutes.md is readable via WebDAV
     read_status, read_text = verify_webdav_read(user, password, minutes_rel)
     minutes_ok = read_status == 200 and "## 会议概览" in read_text
     checks.append(("minutes_md_readable", minutes_ok, f"HTTP {read_status}, len={len(read_text)}"))
 
-    # 3. Share to group 'admin' exists via OCS
-    share_item = verify_ocs_group_share(user, password, "测试部门", "admin")
-    share_ok = share_item is not None and share_item.get("permissions") == 1
-    checks.append(
-        (
-            "ocs_group_share_admin",
-            share_ok,
-            f"share_id={share_item.get('id') if share_item else None}, permissions={share_item.get('permissions') if share_item else None}",
+    # 3. Every group participant of the room has a read-only share.
+    for group in target.get("groups") or []:
+        share_item = verify_ocs_group_share(user, password, room_folder, group)
+        share_ok = share_item is not None and share_item.get("permissions") == 1
+        checks.append(
+            (
+                f"ocs_group_share_{group}",
+                share_ok,
+                f"share_id={share_item.get('id') if share_item else None}, permissions={share_item.get('permissions') if share_item else None}",
+            )
         )
-    )
 
     # 4. Talk message id returned
     talk = result.get("talk") or {}
@@ -162,6 +162,7 @@ def main() -> int:
     checks.append(("talk_message_sent", talk_ok, f"room={talk.get('room')}, message_id={talk.get('message_id')}, error={talk.get('error')}"))
 
     all_passed = all(ok for _, ok, _ in checks)
+    print(f"Room:           {target.get('name')} ({target.get('token')})")
     print(f"Archive folder: {folder}")
     print(f"Archive URL:    {result.get('url')}")
     print(f"Files:          {result.get('files')}")

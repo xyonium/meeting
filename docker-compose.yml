@@ -27,8 +27,6 @@ services:
       - NEXTCLOUD_BASE_URL=${NEXTCLOUD_BASE_URL:-}
       - NEXTCLOUD_USER=${NEXTCLOUD_USER:-}
       - NEXTCLOUD_APP_PASSWORD=${NEXTCLOUD_APP_PASSWORD:-}
-      - NEXTCLOUD_DEPARTMENTS_FILE=${NEXTCLOUD_DEPARTMENTS_FILE:-/data/departments.json}
-      - NEXTCLOUD_TALK_ROOM=${NEXTCLOUD_TALK_ROOM:-}
       # 可选：设置后 /v1/* 需要 Bearer token（页面会提示输入）
       - MEETING_API_TOKEN=${MEETING_API_TOKEN:-}
       # 仅 ASR_BACKEND=local 时需要

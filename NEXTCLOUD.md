@@ -1,117 +1,89 @@
-# Nextcloud 归档
+# Nextcloud 归档（以 Talk 房间为准）
 
-纪要生成后，一键归档到 Nextcloud，并按部门做**只读**共享；同时推送一条 Talk 消息。
+纪要生成后，选择 **bot 所在的 Talk 群/房间**，系统自动：
+
+1. 归档到 `会议纪要-<群名>/<日期>-<标题>/`（群名本身以“会议纪要”开头时不再重复加前缀）；
+2. 把该目录 **只读** 共享给这个群的组；如果群没有组、只有成员，就逐个共享给成员；
+3. 把纪要摘要和目录链接 **推回同一个 Talk 群**。
+
+没有 `departments.json`，也不需要手工建部门/目录。**bot 被拉进哪个群，哪个群就是归档目标。**
 
 ## 数据流
 
 ```
-minutes.md / transcript.md / meta.json
-        │
-        ▼
-meeting-bot（Nextcloud 服务账号）
-  /会议纪要-<部门>/<YYYY-MM-DD>-<标题>/
-        │
-        ├── WebDAV MKCOL + PUT
-        ├── OCS 共享：/会议纪要-<部门> → <部门组>，permissions=1（只读）
-        └── Talk：POST /apps/spreed/api/v1/chat/<room-token>
+Talk 群（bot 是参与者）
+   │  GET /apps/spreed/api/v4/room
+   │  GET /apps/spreed/api/v4/room/{token}/participants
+   ▼
+群名 → 目录名        组/成员 → 只读共享目标
+   │
+   ├── WebDAV MKCOL/PUT
+   ├── OCS 共享（组 permissions=1；无组时按用户共享）
+   └── Talk 推送回同一个 room token
 ```
-
-部门成员在 Nextcloud 根目录看到 `会议纪要-<部门>`（共享挂载点），只能读，不能改。
-服务账号 `meeting-bot` 拥有目录，应用用它写入。
 
 ## 配置
 
-### 1. 服务账号
-
-已经创建 `meeting-bot`，凭据在 GPU 机的：
-
-```
-/home/eli/meeting-asr-service/data/nextcloud.env
-```
-
-格式：
+`/home/eli/meeting-asr-service/data/nextcloud.env`（0600，不入库）：
 
 ```dotenv
 NEXTCLOUD_BASE_URL=https://cloud.savorcare.com
 NEXTCLOUD_USER=meeting-bot
 NEXTCLOUD_APP_PASSWORD=<app password>
-NEXTCLOUD_DEPARTMENTS_FILE=/data/departments.json
-NEXTCLOUD_TALK_ROOM=<默认 Talk 房间 token>
 MEETING_API_TOKEN=<可选；设置后 /v1/* 需要 Bearer token>
 ```
 
-该文件不应提交到 git（`data/` 已忽略），权限 0600。
+服务账号已经创建为 `meeting-bot`。它只需要是目标 Talk 群的参与者；不需要 Nextcloud 管理员。
 
-### 2. 部门映射
+修改 env 后重启 `meeting-ui`（配置是进程内单例）。
 
-`/data/departments.json`，容器内路径；宿主路径：
+## 使用
 
-```
-/home/eli/meeting-asr-service/data/departments.json
-```
+页面「4 · 归档到 Nextcloud」里会列出 bot 当前所在的 Talk 群：
 
-```json
-{
-  "研发": {"group": "RnD_ALL", "folder": "会议纪要-研发", "talk_room": ""},
-  "临床": {"group": "Clinical_Application", "folder": "会议纪要-临床"}
-}
-```
+- 群里有 Nextcloud 组：共享给组（只读），群成员通过组获得权限；
+- 群里只有用户：逐个共享给这些用户（只读）；
+- 一对一、changelog、Note-to-self、以及只有 bot 自己的房间会被过滤掉；
+- 同名群目录冲突时自动加 room token 后缀。
 
-- `group`：必填，Nextcloud 组名；共享给这个组，权限固定为只读。
-- `folder`：可选，默认 `会议纪要-<部门>`；不要带 `/`。
-- `talk_room`：可选，默认用 `NEXTCLOUD_TALK_ROOM`；为空则只归档、不推送。
-
-部门目录和共享在**第一次归档时自动创建**，不需要手工建。
-修改 `departments.json` 或 `nextcloud.env` 后要重启 `meeting-ui`（配置是进程内单例）。
-
-### 3. Talk 房间
-
-服务账号必须是该房间的参与者。当前测试房间：
-
-```
-会议纪要测试    token = 9bcrcv4n
-```
-
-生产建议每个部门建一个房间，把 `meeting-bot` 拉进去，然后在 `departments.json` 里填各自的 `talk_room`。
-当前配置没有逐部门房间，全部回落到 `NEXTCLOUD_TALK_ROOM=9bcrcv4n`，这是测试用房。
+第一次归档某个群时，自动创建 `会议纪要-<群名>` 目录和共享；后续复用。
 
 ## API
 
 ```http
-GET  /v1/archive/departments
-     → {"enabled": true, "departments": [{name, group, folder, talk_configured}]}
+GET  /v1/archive/rooms
+     → {"enabled": true, "rooms": [
+          {"token":"...", "name":"研发例会", "type":2,
+           "groups":["RnD_ALL"], "user_count":8, "folder":"会议纪要-研发例会"}
+        ]}
 
 POST /v1/web/archive
 {
   "markdown":   "纪要 Markdown（必填）",
   "title":      "会议标题",
-  "department": "研发",
+  "room":       "Talk room token（必填）",
   "transcript": "逐字稿 Markdown（可选）",
   "meta":       {"job_id": "..."},
   "push_talk":  true
 }
-     → {ok, department, folder, url, files, share, talk}
+     → {ok, room, folder, url, files, shares, talk}
 ```
 
-`markdown` 为空、部门不存在、Nextcloud 不可达都会返回错误，不会返回假成功。
-Talk 推送失败不会让归档失败，结果里 `talk.ok=false` + `error`。
+`room` 不是 bot 参与的群 → 400；Nextcloud 写失败 → 502；不会返回假成功。
+Talk 推送失败不会让归档失败，`talk.ok=false` + `error`。
+
+旧版 `/v1/archive/departments` 和 `department` 字段仅保留兼容，不再由页面使用。
 
 ## 认证
 
 设置 `MEETING_API_TOKEN` 后，除 `/health`、`/v1/health`、`/v1/auth-check` 外，
-所有 `/v1/*` 需要：
-
-```
-Authorization: Bearer <token>
-```
-
-页面首次遇到 401 会弹窗要求输入；token 存在浏览器 `localStorage`，右上角
-「API Token」可以修改或清除。
+所有 `/v1/*` 需要 `Authorization: Bearer <token>`。页面首次 401 会弹窗要求输入，
+并在原请求上重试（不会刷新丢纪要）；右上角「API Token」可改/清除。
 
 当前 token 在 GPU 机：
 
-```
-/home/eli/meeting-asr-service/data/api_token.txt
+```bash
+cat /home/eli/meeting-asr-service/data/api_token.txt
 ```
 
 ## 测试
@@ -121,18 +93,18 @@ cd /home/eli/ai-tool/meeting-asr-service
 python3 scripts/test_nextcloud.py
 ```
 
-该脚本用 `meeting-bot` 归档到 `测试部门`，并独立验证：
+脚本以 `meeting-bot` 身份列出房间，归档到 `9bcrcv4n`（会议纪要测试），并验证：
 
-- 部门目录存在（WebDAV PROPFIND）
+- 房间目录存在（WebDAV PROPFIND）
 - `minutes.md` 可读
-- `admin` 组只读共享存在
+- 房间里的组（`admin`）有只读共享
 - Talk 消息 id 返回
 
 ## 已知限制
 
-- 只做**部门级只读共享**，不细分到个人；个人权限由 Nextcloud 组管理。
-- 未使用 Group Folders；走服务账号目录 + 普通组共享。现有 `研发`/`OpenProject`
-  两个 Group Folder 不受影响。
-- 服务账号配额 50 GB；纪要本身很小，但如果以后上传音频要扩容。
-- 归档日期固定 UTC+8（`ARCHIVE_TZ_OFFSET_HOURS` 可改）；容器本身是 UTC。
-- 归档是同步请求；90 分钟会议的 minutes + transcript 约几十 KB，实测 ~8 秒。
+- bot 必须是群成员；没被拉进群就不会出现在列表里。
+- 群名改名不会自动重命名已存在的归档目录（后续归档仍用旧目录）。
+- 群里有组时只共享给组，不再逐个共享给用户（避免重复）。
+- 服务账号配额 50 GB；纪要本身很小，以后要传音频再扩容。
+- 归档日期固定 UTC+8（`ARCHIVE_TZ_OFFSET_HOURS` 可改）。
+- 测试数据 `会议纪要测试`、`测试部门`、`测试部门2` 在 Nextcloud 里，确认后可删。

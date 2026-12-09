@@ -47,9 +47,7 @@
 | `MINUTES_LLM_DISABLE_THINKING` | `0` | `1` 时发 `chat_template_kwargs.enable_thinking=false`；实测 4B 一块 5 分钟 → 5 秒 |
 | `MINUTES_LLM_TIMEOUT` | `600` | 单次 LLM 超时；27B 冷启动建议 `1200` |
 | `NEXTCLOUD_BASE_URL` | — | Nextcloud 地址；配置后启用纪要归档 |
-| `NEXTCLOUD_USER` / `NEXTCLOUD_APP_PASSWORD` | — | 归档服务账号（当前 `meeting-bot`） |
-| `NEXTCLOUD_DEPARTMENTS_FILE` | `/data/departments.json` | 部门 → 组 / 目录 / Talk 房间映射 |
-| `NEXTCLOUD_TALK_ROOM` | — | 默认 Talk 房间 token |
+| `NEXTCLOUD_USER` / `NEXTCLOUD_APP_PASSWORD` | — | 归档服务账号（当前 `meeting-bot`）；把它拉进哪个 Talk 群，就以哪个群为目标 |
 | `MEETING_API_TOKEN` | — | 设置后 `/v1/*` 需要 `Authorization: Bearer` |
 
 ## 语言参数
@@ -70,7 +68,8 @@
 
 ## Nextcloud 归档
 
-纪要生成后可一键归档到 Nextcloud，按部门做只读共享并推送 Talk。配置、目录结构和
+纪要生成后可一键归档到 Nextcloud。以 Talk 房间为准：bot 在哪个群，就归档到
+`会议纪要-<群名>`、只读共享给该群的组/成员，并推回同一个群。配置、目录结构和
 认证说明见 [NEXTCLOUD.md](NEXTCLOUD.md)。
 
 ## 构建

@@ -48,6 +48,32 @@ class NextcloudError(Exception):
 
 
 @dataclass(frozen=True)
+class RoomConfig:
+    """A Talk conversation the bot belongs to.
+
+    The room is the source of truth: its name becomes the archive folder and its
+    group/user participants become the read-only share targets.
+    """
+
+    token: str
+    name: str
+    type: int
+    groups: tuple[str, ...]
+    users: tuple[str, ...]
+    folder: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "token": self.token,
+            "name": self.name,
+            "type": self.type,
+            "groups": list(self.groups),
+            "user_count": len(self.users),
+            "folder": self.folder,
+        }
+
+
+@dataclass(frozen=True)
 class DepartmentConfig:
     """Normalized configuration for a single department."""
 
@@ -272,6 +298,271 @@ class NextcloudArchiver:
 
     def departments(self) -> list[dict[str, str]]:
         return [self._departments[name].to_dict() for name in sorted(self._departments)]
+
+    # ------------------------------------------------------------------ rooms
+    def _room_participants(self, token: str) -> list[dict[str, Any]]:
+        token_enc = urllib.parse.quote(token, safe="")
+        data = self._ocs_request(
+            "GET",
+            f"/ocs/v2.php/apps/spreed/api/v4/room/{token_enc}/participants",
+        )
+        participants = data.get("ocs", {}).get("data") or []
+        return participants if isinstance(participants, list) else []
+
+    def _room_configs(self) -> list[RoomConfig]:
+        """Discover the Talk rooms the bot belongs to and their share targets."""
+        if not self.enabled:
+            return []
+        data = self._ocs_request("GET", "/ocs/v2.php/apps/spreed/api/v4/room")
+        rooms = data.get("ocs", {}).get("data") or []
+        if not isinstance(rooms, list):
+            return []
+
+        parsed: list[RoomConfig] = []
+        seen_folders: set[str] = set()
+        for item in rooms:
+            if not isinstance(item, dict):
+                continue
+            try:
+                room_type = int(item.get("type") or 0)
+            except (TypeError, ValueError):
+                room_type = 0
+            # 1 one-to-one, 4 changelog, 6 note-to-self: not meeting rooms.
+            if room_type not in (2, 3):
+                continue
+            token = str(item.get("token") or "").strip()
+            if not token:
+                continue
+
+            participants = self._room_participants(token)
+            groups = tuple(sorted({
+                str(p.get("actorId"))
+                for p in participants
+                if isinstance(p, dict)
+                and p.get("actorType") == "groups"
+                and p.get("actorId")
+            }))
+            users = tuple(sorted({
+                str(p.get("actorId"))
+                for p in participants
+                if isinstance(p, dict)
+                and p.get("actorType") == "users"
+                and p.get("actorId")
+                and str(p.get("actorId")) != self.username
+            }))
+
+            # A room with no other participants (only the bot) has nowhere to
+            # share to; hide it instead of offering a dead option.
+            if not groups and not users:
+                continue
+
+            raw_name = str(item.get("name") or item.get("displayName") or "").strip()
+            name = raw_name or f"Talk-{token}"
+            safe_name = _sanitize_name(name, max_len=80, fallback=f"Talk-{token}")
+            folder = safe_name if safe_name.startswith("会议纪要") else f"会议纪要-{safe_name}"
+            if folder in seen_folders:
+                folder = f"{folder}-{token}"
+            seen_folders.add(folder)
+
+            parsed.append(RoomConfig(
+                token=token,
+                name=name,
+                type=room_type,
+                groups=groups,
+                users=users,
+                folder=folder,
+            ))
+        return sorted(parsed, key=lambda r: r.name.lower())
+
+    def rooms(self) -> list[dict[str, Any]]:
+        return [r.to_dict() for r in self._room_configs()]
+
+    def _archive_now(self) -> datetime:
+        # The container runs in UTC; meeting dates must be the office's local
+        # date (Asia/Shanghai, UTC+8, no DST).
+        try:
+            tz_offset = float(os.getenv("ARCHIVE_TZ_OFFSET_HOURS", "8"))
+            if not (-12.0 <= tz_offset <= 14.0):
+                raise ValueError("out of range")
+        except ValueError:
+            tz_offset = 8.0
+        return datetime.now(timezone(timedelta(hours=tz_offset)))
+
+    def _ensure_user_share(self, folder: str, user: str) -> dict[str, Any]:
+        share_path = f"/{folder}"
+        query = urllib.parse.urlencode({"path": share_path})
+        existing = self._ocs_request(
+            "GET",
+            f"/ocs/v2.php/apps/files_sharing/api/v1/shares?{query}",
+        )
+        items = existing.get("ocs", {}).get("data") or []
+        if isinstance(items, list):
+            for item in items:
+                if (
+                    isinstance(item, dict)
+                    and item.get("share_type") == 0
+                    and item.get("share_with") == user
+                ):
+                    share_id = item.get("id")
+                    perms = item.get("permissions")
+                    updated = False
+                    if share_id and perms != 1:
+                        self._ocs_request(
+                            "PUT",
+                            f"/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}",
+                            form_data={"permissions": 1},
+                        )
+                        updated = True
+                    return {
+                        "user": user,
+                        "created": False,
+                        "updated": updated,
+                        "share_id": share_id,
+                    }
+
+        created = self._ocs_request(
+            "POST",
+            "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+            form_data={
+                "path": share_path,
+                "shareType": 0,
+                "shareWith": user,
+                "permissions": 1,
+            },
+        )
+        data = created.get("ocs", {}).get("data")
+        if not isinstance(data, dict) or not data.get("id"):
+            raise NextcloudError(
+                f"Nextcloud did not return a share id for /{folder} -> user {user}",
+                method="POST",
+                path="/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                status=200,
+            )
+        return {
+            "user": user,
+            "created": True,
+            "updated": False,
+            "share_id": data.get("id"),
+        }
+
+    def archive_room(
+        self,
+        room_token: str,
+        markdown: str,
+        title: str,
+        transcript: str | None = None,
+        meta: dict[str, Any] | None = None,
+        push_talk: bool = True,
+    ) -> dict[str, Any]:
+        """Archive to the Talk room's folder and push back to the same room.
+
+        The room is the source of truth: its name selects the folder, its group
+        participants (or, for user-only rooms, its users) get a read-only share,
+        and the notification goes to the same token.
+        """
+        room = next((r for r in self._room_configs() if r.token == room_token), None)
+        if room is None:
+            raise NextcloudError(f"Bot is not a participant of Talk room '{room_token}'")
+
+        now = self._archive_now()
+        safe_title = _sanitize_name(title, max_len=60, fallback="meeting")
+
+        self._mkcol(room.folder)
+        shares: list[dict[str, Any]] = []
+        if room.groups:
+            for group in room.groups:
+                shares.append(self._ensure_group_share(room.folder, group))
+        elif room.users:
+            for user in room.users:
+                shares.append(self._ensure_user_share(room.folder, user))
+
+        base_dir = f"{now.strftime('%Y-%m-%d')}-{safe_title}"
+        meeting_dir = base_dir
+        if not self._mkcol(f"{room.folder}/{meeting_dir}"):
+            for attempt in range(1, 50):
+                candidate = f"{base_dir}-{now.strftime('%H%M%S')}-{attempt}"
+                if self._mkcol(f"{room.folder}/{candidate}"):
+                    meeting_dir = candidate
+                    break
+            else:
+                raise NextcloudError(
+                    f"Could not create a unique meeting folder under /{room.folder}"
+                )
+
+        folder_rel = f"{room.folder}/{meeting_dir}"
+        files = ["minutes.md"]
+        has_transcript = bool(transcript and transcript.strip())
+        if has_transcript:
+            files.append("transcript.md")
+        files.append("meta.json")
+
+        self._put_bytes(
+            f"{folder_rel}/minutes.md",
+            (markdown or "").encode("utf-8"),
+            "text/markdown; charset=utf-8",
+        )
+        if has_transcript and transcript is not None:
+            self._put_bytes(
+                f"{folder_rel}/transcript.md",
+                transcript.encode("utf-8"),
+                "text/markdown; charset=utf-8",
+            )
+
+        meta_payload: dict[str, Any] = dict(meta) if meta else {}
+        meta_payload.update(
+            {
+                "title": title,
+                "room": room.name,
+                "room_token": room.token,
+                "groups": list(room.groups),
+                "created_at": now.isoformat(),
+                "files": files,
+            }
+        )
+        self._put_bytes(
+            f"{folder_rel}/meta.json",
+            json.dumps(meta_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+            "application/json; charset=utf-8",
+        )
+
+        url = f"{self.base_url}/index.php/apps/files/?dir=/{urllib.parse.quote(folder_rel)}"
+
+        if push_talk:
+            try:
+                talk_info = self._post_talk(
+                    room=room.token,
+                    title=safe_title,
+                    department=room.name,
+                    markdown=markdown,
+                    url=url,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Nextcloud Talk notification failed for room=%s: %s",
+                    room.token,
+                    exc,
+                )
+                talk_info = {"ok": False, "room": room.token, "error": str(exc)}
+        else:
+            talk_info = {"ok": False, "skipped": True, "reason": "push_talk=False"}
+
+        logger.info(
+            "Archived meeting '%s' for Talk room '%s' to '/%s' (files=%s, shares=%d)",
+            safe_title,
+            room.name,
+            folder_rel,
+            files,
+            len(shares),
+        )
+        return {
+            "ok": True,
+            "room": room.to_dict(),
+            "folder": f"/{folder_rel}",
+            "url": url,
+            "files": files,
+            "shares": shares,
+            "talk": talk_info,
+        }
 
     def _auth_header(self) -> str:
         token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")

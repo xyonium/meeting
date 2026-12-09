@@ -200,8 +200,8 @@
   <section class="card" id="archiveCard" style="display:none">
     <h2>4 · 归档到 Nextcloud</h2>
     <div class="row" style="margin-bottom:10px">
-      <span class="muted">部门：</span>
-      <select id="archiveDept" style="width:260px"></select>
+      <span class="muted">Talk 群/房间：</span>
+      <select id="archiveRoom" style="width:320px"></select>
       <button id="archiveBtn">归档并推送 Talk</button>
       <span class="status" id="archiveMsg"></span>
     </div>
@@ -450,9 +450,9 @@ $('#applyWordsBtn').addEventListener('click', () => {
 });
 
 // ---------- Nextcloud archive ----------
-async function loadArchiveDepartments(){
+async function loadArchiveRooms(){
   try{
-    const r = await fetch('/v1/archive/departments');
+    const r = await fetch('/v1/archive/rooms');
     let d;
     try { d = await r.json(); } catch { throw new Error(`HTTP ${r.status}`); }
     if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
@@ -462,23 +462,24 @@ async function loadArchiveDepartments(){
         : 'Nextcloud 未配置（NEXTCLOUD_* 环境变量）';
       return;
     }
-    const sel = $('#archiveDept');
+    const sel = $('#archiveRoom');
     sel.innerHTML = '';
-    (d.departments || []).forEach(x => {
+    (d.rooms || []).forEach(x => {
       const o = document.createElement('option');
-      o.value = x.name;
-      o.textContent = `${x.name}（${x.group}）`;
+      o.value = x.token;
+      const who = (x.groups && x.groups.length) ? x.groups.join('、') : `${x.user_count} 位成员`;
+      o.textContent = `${x.name}（${who}）`;
       sel.appendChild(o);
     });
-    if (!(d.departments || []).length) $('#archiveMsg').textContent = '没有可用部门配置';
-  }catch(e){ $('#archiveMsg').textContent = '读取部门失败：' + e.message; }
+    if (!(d.rooms || []).length) $('#archiveMsg').textContent = 'bot 还没有加入任何 Talk 群';
+  }catch(e){ $('#archiveMsg').textContent = '读取 Talk 房间失败：' + e.message; }
 }
-loadArchiveDepartments();
+loadArchiveRooms();
 
 $('#archiveBtn').addEventListener('click', async () => {
   if (!state.minutes){ $('#archiveMsg').textContent = '先生成纪要'; return; }
-  const dept = $('#archiveDept').value;
-  if (!dept){ $('#archiveMsg').textContent = '请选择部门'; return; }
+  const roomToken = $('#archiveRoom').value;
+  if (!roomToken){ $('#archiveMsg').textContent = '请选择 Talk 群/房间'; return; }
   $('#archiveBtn').disabled = true;
   $('#archiveMsg').textContent = '归档中…';
   $('#archiveMsg').style.color = '';
@@ -490,7 +491,7 @@ $('#archiveBtn').addEventListener('click', async () => {
         markdown: state.minutes,
         transcript: buildMarkdown(),
         title: $('#meetingTitle').value || '会议纪要',
-        department: dept,
+        room: roomToken,
         meta: { job_id: state.jobId, turns: state.turns.length }
       })
     });
@@ -505,8 +506,12 @@ $('#archiveBtn').addEventListener('click', async () => {
     const info = document.createElement('div');
     info.className = 'status';
     const talk = d.talk || {};
-    info.textContent = `${d.share && d.share.created ? '已创建部门共享' : '部门共享已存在'} · Talk: ` +
-      (talk.ok ? '已推送' : (talk.reason || talk.error || '未推送'));
+    const shares = d.shares || [];
+    const shareText = shares.length
+      ? `共享 ${shares.length} 个（${shares.map(x => x.group || x.user).join('、')}）`
+      : '没有共享目标';
+    info.textContent = `${d.room ? d.room.name + ' · ' : ''}${shareText} · Talk: ` +
+      (talk.ok ? '已推送回同一房间' : (talk.reason || talk.error || '未推送'));
     $('#archiveResult').appendChild(a);
     $('#archiveResult').appendChild(info);
   }catch(e){

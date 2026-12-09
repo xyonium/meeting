@@ -42,7 +42,10 @@ class ArchiveRequest(BaseModel):
 
     markdown: str
     title: str = "会议纪要"
-    department: str
+    # New room-centric API: the Talk room is the source of truth.
+    room: Optional[str] = None
+    # Deprecated compatibility path; used only when `room` is omitted.
+    department: Optional[str] = None
     transcript: Optional[str] = None
     meta: Optional[Dict[str, Any]] = None
     push_talk: bool = True
@@ -133,6 +136,20 @@ def archive_departments():
         # A bad departments.json must show up as "not configured", not a 500.
         logger.warning("Nextcloud archive config error: %s", exc)
         return {"enabled": False, "departments": [], "error": str(exc)}
+
+
+@app.get("/v1/archive/rooms")
+def archive_rooms():
+    """Talk rooms the bot belongs to; each is an archive target."""
+    try:
+        archiver = get_archiver()
+        return {
+            "enabled": archiver.enabled,
+            "rooms": archiver.rooms() if archiver.enabled else [],
+        }
+    except NextcloudError as exc:
+        logger.warning("Nextcloud room discovery error: %s", exc)
+        return {"enabled": False, "rooms": [], "error": str(exc)}
 
 
 @app.get("/v1/models")
@@ -701,16 +718,30 @@ def web_archive(payload: ArchiveRequest):
     """
     markdown = (payload.markdown or "").strip()
     title = (payload.title or "会议纪要").strip()
+    room = (payload.room or "").strip()
     department = (payload.department or "").strip()
     if not markdown:
         raise HTTPException(status_code=400, detail="markdown is required")
-    if not department:
-        raise HTTPException(status_code=400, detail="department is required")
+    if not room and not department:
+        raise HTTPException(status_code=400, detail="room or department is required")
 
     try:
         archiver = get_archiver()
         if not archiver.enabled:
             raise HTTPException(status_code=503, detail="Nextcloud 未配置（NEXTCLOUD_* 环境变量）")
+
+        if room:
+            if room not in {r["token"] for r in archiver.rooms()}:
+                raise HTTPException(status_code=400, detail=f"未知 Talk 房间：{room}")
+            return archiver.archive_room(
+                room_token=room,
+                markdown=markdown,
+                title=title,
+                transcript=payload.transcript,
+                meta=payload.meta,
+                push_talk=payload.push_talk,
+            )
+
         if department not in {d["name"] for d in archiver.departments()}:
             raise HTTPException(status_code=400, detail=f"未知部门：{department}")
         return archiver.archive(
