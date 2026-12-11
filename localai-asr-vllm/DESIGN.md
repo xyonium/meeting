@@ -57,7 +57,7 @@ qwen-asr 0.0.6 的 `streaming_transcribe()` 内部就是同步的 `self.model.ge
 - 自己做优先级队列，保证 2s 的 live chunk 不被 8 路 batch 阻塞；
 - 自己处理 KV 共享与抢占。
 
-这是一次大重写，且 vLLM 0.14 的优先级调度能力有限。**两引擎的代价是每引擎一份 3.87 GiB 权重，合计约 14–15 GiB；这台机器 96 GiB，付得起。**
+这是一次大重写，且 vLLM 0.14 的优先级调度能力有限。**两引擎的代价是每引擎一份 3.87 GiB 权重：加载约 15 GiB，长音频高水位两卡合计约 27.6 GiB；这台机器 96 GiB，付得起，但单卡需要约 28 GiB 空闲。**
 
 已实测：同一进程内顺序加载两个 `vllm.LLM`（各 `gpu_memory_utilization=0.18`、`max_model_len=2048`、`max_num_seqs=1`）在 V100 上成功，`BOTH_OK`。**但 vLLM 没有 per-engine 的设备选择，两个引擎共享 `CUDA_VISIBLE_DEVICES`；在生产机上 batch 已占满一张卡时，live 再也挤不进去。** 因此最终实现把 live engine 放进独立 worker 进程（`live_worker.py`），由父进程用第二个 GPU 启动它；batch 仍在父进程。这样两张卡各自有足够余量，也顺带隔离了进程崩溃/锁竞争。
 
@@ -162,9 +162,9 @@ class LiveEngine:
 
 | 引擎 | gpu_memory_utilization | 预估 |
 | :--- | ---: | ---: |
-| batch（4096、4 seqs）+ aligner | 0.26 | ~10.4 GiB |
-| live（2048、1 seq） | 0.20 | ~6.4 GiB |
-| **两张卡分别占用** | | **batch 卡 ~10.4 / live 卡 ~6.4** |
+| batch（4096、8 seqs、4096 batched tokens）+ aligner | 0.26 | 加载 8.9 GiB / 长音频高水位 **21.7 GiB** |
+| live（2048、1 seq） | 0.20 | **5.9 GiB** |
+| **两卡最坏合计** | | **约 27.6 GiB** |
 
 - batch 选一张 free ≥ 15 GiB 的卡；live 再选**另一张** free ≥ 7 GiB 的卡。两张卡分开后，batch 10 分钟实测 22.9s，live 2s chunk 稳态 0.3–0.7s。
 - 如果找不到第二张卡，live 会退回 batch 卡，但大概率 OOM；日志会打印实际选择，运维据此调整。
