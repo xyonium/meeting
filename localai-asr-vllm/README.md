@@ -30,6 +30,7 @@ qwen-asr 0.0.6 的 `streaming_transcribe()` 内部是同步的 `vllm.LLM.generat
 | 本后端 batch（0.26、4 seqs、8-way、forced aligner） | **29.0s** | **2633** | 有（209 段） |
 | 本后端 batch，不加载 aligner | 26.2s | 2633 | 无 |
 | 本后端 batch，90 分钟长音频 | **210.9s** | 23817 | 有（1874 段） |
+| 本后端 batch，8 并发×60s | **19.0s** | 8×268 | 有 |
 
 - 30s 音频：冷启动 11.1s，热态 **3.87s**（当前后端 8.0s）。
 - 模型加载：batch + aligner **48.3s**；live worker 后台另约 30s。
