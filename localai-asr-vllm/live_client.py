@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -42,7 +43,17 @@ class LiveClient:
             return json.loads(resp.read().decode("utf-8"))
 
     # ------------------------------------------------------------------
+    def _port_in_use(self) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            return sock.connect_ex(("127.0.0.1", self.port)) == 0
+
     def start(self, wait_ready: float = 60.0) -> None:
+        if self._port_in_use():
+            raise RuntimeError(
+                f"live worker port {self.port} is already in use "
+                "(stale live_worker?); refusing to attach to it"
+            )
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_worker.py")
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = str(self.gpu_index)
@@ -53,18 +64,28 @@ class LiveClient:
             [sys.executable, script, "--port", str(self.port)],
             env=env,
             close_fds=True,
+            start_new_session=True,
         )
-        deadline = time.time() + wait_ready
-        while time.time() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"live worker exited with code {self.proc.returncode}")
-            try:
-                if self._get("/health").get("ok"):
-                    return
-            except (urllib.error.URLError, ConnectionError, TimeoutError):
-                pass
-            time.sleep(0.25)
-        raise RuntimeError("live worker did not become healthy")
+        try:
+            deadline = time.time() + wait_ready
+            while time.time() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(
+                        f"live worker exited with code {self.proc.returncode}"
+                    )
+                try:
+                    if self._get("/health").get("ok"):
+                        return
+                except (urllib.error.URLError, ConnectionError, TimeoutError):
+                    pass
+                time.sleep(0.25)
+            raise RuntimeError("live worker did not become healthy")
+        except Exception:
+            self.unload()
+            raise
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
 
     def load(self, timeout: float = 300.0) -> None:
         body = {
@@ -82,10 +103,16 @@ class LiveClient:
     # ------------------------------------------------------------------
     # The methods below are what ws_vosk.VoskSession calls.  ``state`` is an
     # integer id owned by the worker process.
-    def init_state(self, language: str | None, chunk_size_sec: float):
+    def init_state(
+        self,
+        language: str | None,
+        chunk_size_sec: float,
+        context: str = "",
+    ):
         return int(self._post("/init", {
             "language": language,
             "chunk_size_sec": chunk_size_sec,
+            "context": context or "",
         }).get("state", 0))
 
     def feed(self, pcm16k: np.ndarray, state) -> str:
@@ -99,18 +126,32 @@ class LiveClient:
         return str(self._post("/finish", {"state": int(state)}).get("text", ""))
 
     def unload(self) -> None:
-        if self.proc is None:
+        proc = self.proc
+        if proc is None:
             return
+        self.proc = None
         try:
             self._post("/shutdown", {}, timeout=10.0)
         except Exception:
             pass
         try:
-            self.proc.wait(timeout=10.0)
+            proc.wait(timeout=10.0)
+            return
         except subprocess.TimeoutExpired:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        self.proc = None
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass

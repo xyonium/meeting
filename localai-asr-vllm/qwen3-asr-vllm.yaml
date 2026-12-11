@@ -8,16 +8,20 @@ options:
     - gpu:auto
     - batch_gpu_memory_utilization:0.26
     - batch_max_model_len:4096
-    - batch_max_num_seqs:4
+    - batch_max_num_seqs:8
+    - batch_vllm_max_num_batched_tokens:4096
     - batch_max_new_tokens:1024
     - batch_max_inference_batch_size:8
     - live_gpu_memory_utilization:0.20
     - live_max_model_len:2048
     - live_max_num_seqs:1
+    - live_vllm_max_num_batched_tokens:2048
     - live_max_new_tokens:128
     - live_chunk_size_sec:2.0
     - live_worker_port:2710
     - live_max_segment_sec:8.0
+    - live_mode:preload
+    - live_gpu:auto
     - forced_aligner:Qwen/Qwen3-ForcedAligner-0.6B
     - stream_port:2703
 

@@ -48,6 +48,12 @@ class BackendConfig:
     live_worker_port: int = 2710
     live_chunk_size_sec: float = 2.0
     live_max_segment_sec: float = 8.0
+    live_mode: str = "preload"  # preload | lazy | off
+    live_gpu: str = "auto"
+    chunk_sec: float = 60.0
+    chunk_search_sec: float = 6.0
+    chunk_min_sec: float = 20.0
+    single_shot_mult: float = 1.5
     batch: EngineConfig = field(default_factory=lambda: EngineConfig(model_path=""))
     live: EngineConfig = field(default_factory=lambda: EngineConfig(model_path=""))
 
@@ -62,12 +68,25 @@ class BackendConfig:
         cfg.live_worker_port = int(o.get("live_worker_port", 2710))
         cfg.live_chunk_size_sec = float(o.get("live_chunk_size_sec", 2.0))
         cfg.live_max_segment_sec = float(o.get("live_max_segment_sec", 8.0))
+        cfg.live_mode = str(o.get("live_mode", "preload")).strip().lower()
+        if cfg.live_mode not in ("preload", "lazy", "off"):
+            raise ValueError(f"live_mode must be preload, lazy or off; got {cfg.live_mode!r}")
+        cfg.live_gpu = str(o.get("live_gpu", "auto")).strip()
+        cfg.chunk_sec = float(o.get("chunk_sec", os.environ.get("QWEN_ASR_CHUNK_SEC", "60")))
+        cfg.chunk_search_sec = float(o.get("chunk_search_sec", os.environ.get("QWEN_ASR_CHUNK_SEARCH_SEC", "6")))
+        cfg.chunk_min_sec = float(o.get("chunk_min_sec", os.environ.get("QWEN_ASR_CHUNK_MIN_SEC", "20")))
+        cfg.single_shot_mult = float(o.get("single_shot_mult", 1.5))
         aligner_dtype = str(o.get("aligner_dtype", "float16"))
 
         def engine(prefix: str, defaults: dict) -> EngineConfig:
             def get(name, default):
                 return o.get(f"{prefix}{name}", default)
 
+            extra = {
+                key[len(prefix) + 5:]: value
+                for key, value in o.items()
+                if key.startswith(f"{prefix}vllm_")
+            }
             return EngineConfig(
                 model_path=model_path,
                 forced_aligner=cfg.forced_aligner if prefix == "batch_" else None,
@@ -79,17 +98,18 @@ class BackendConfig:
                 enforce_eager=bool(get("enforce_eager", True)),
                 dtype=str(get("dtype", "float16")),
                 aligner_dtype=aligner_dtype,
+                extra=extra,
             )
 
         cfg.batch = engine("batch_", {
-            "gpu_memory_utilization": 0.22,
+            "gpu_memory_utilization": 0.26,
             "max_model_len": 4096,
             "max_num_seqs": 8,
             "max_new_tokens": 1024,
             "max_inference_batch_size": 8,
         })
         cfg.live = engine("live_", {
-            "gpu_memory_utilization": 0.18,
+            "gpu_memory_utilization": 0.20,
             "max_model_len": 2048,
             "max_num_seqs": 1,
             "max_new_tokens": 128,
@@ -152,8 +172,20 @@ def choose_gpu(requested: str, min_free_mib: int = 15 * 1024) -> int | None:
         return None
 
 
-def choose_live_gpu(exclude: int | None, min_free_mib: int = 7 * 1024) -> int | None:
-    """Pick a second GPU for the live worker, distinct from the batch GPU."""
+def choose_live_gpu(
+    exclude: int | None,
+    requested: str = "auto",
+    min_free_mib: int = 7 * 1024,
+) -> int | None:
+    """Pick a second GPU for the live worker, distinct from the batch GPU.
+
+    ``requested`` may be an explicit index.  With ``auto`` we require a
+    different card; if none exists we fall back to the batch card so a
+    single-GPU host still gets a clear OOM rather than silently disabling live.
+    """
+    req = (requested or "auto").strip().lower()
+    if req not in ("auto", ""):
+        return int(req)
     rows = _gpu_free_mib()
     candidates = [(i, f) for (i, f) in rows if i != exclude and f >= min_free_mib]
     if not candidates:

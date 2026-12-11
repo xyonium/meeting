@@ -343,3 +343,17 @@ def test_unload_stops_worker_and_is_idempotent(fake_qwen_asr, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", None)
     engine.unload()
     assert engine.transcribe([]) == []
+
+
+def test_unload_fails_queued_requests_and_is_idempotent(fake_qwen_asr):
+    eng = BatchEngine(EngineConfig(model_path="m", max_inference_batch_size=8))
+    eng.load()
+    futures = [eng.enqueue(_make_item(i)) for i in range(16)]
+    eng.unload()
+    eng.unload()
+    for fut in futures:
+        assert fut.done()
+        try:
+            fut.result(timeout=0.1)
+        except Exception:
+            pass

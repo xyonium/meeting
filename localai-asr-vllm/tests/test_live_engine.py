@@ -18,9 +18,10 @@ import live_engine
 
 
 class _FakeState:
-    def __init__(self, language: str, chunk_size_sec: float) -> None:
+    def __init__(self, language: str, chunk_size_sec: float, context: str = "") -> None:
         self.language = language
         self.chunk_size_sec = chunk_size_sec
+        self.context = context
         self.audio_accum = np.zeros(0, dtype=np.float32)
         self.text = ""
         self.finished = False
@@ -45,10 +46,19 @@ class _FakeQwenModel:
         with self.counter_lock:
             self.active_calls -= 1
 
-    def init_streaming_state(self, language: str = "", chunk_size_sec: float = 2.0) -> _FakeState:
+    def init_streaming_state(
+        self,
+        language: str = "",
+        chunk_size_sec: float = 2.0,
+        context: str = "",
+    ) -> _FakeState:
         self._enter()
         try:
-            state = _FakeState(language=language, chunk_size_sec=chunk_size_sec)
+            state = _FakeState(
+                language=language,
+                chunk_size_sec=chunk_size_sec,
+                context=context,
+            )
             self.states_created.append(state)
             return state
         finally:

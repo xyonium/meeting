@@ -61,3 +61,40 @@ class LiveEngineProtocol(Protocol):
     def feed(self, pcm16k: np.ndarray, state: Any) -> str: ...
     def finish(self, state: Any) -> str: ...
     def unload(self) -> None: ...
+
+def shutdown_vllm_model(model: Any) -> None:
+    """Best-effort shutdown of a vLLM ``LLM``'s EngineCore.
+
+    Dropping the Python object is not enough: vLLM 0.14 runs EngineCore in a
+    child process, and a busy worker can keep the reference alive past
+    LocalAI's Free timeout.  Walk the known qwen-asr/vLLM wrappers and call
+    ``engine_core.shutdown()`` if present.  Every step is guarded because this
+    is version-specific.
+    """
+    if model is None:
+        return
+    candidates = []
+    for obj in (model, getattr(model, "model", None), getattr(model, "llm_engine", None)):
+        if obj is None:
+            continue
+        engine = getattr(obj, "llm_engine", None)
+        if engine is not None:
+            candidates.append(engine)
+        candidates.append(obj)
+    seen = set()
+    for obj in candidates:
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        core = getattr(obj, "engine_core", None)
+        if core is None:
+            continue
+        shutdown = getattr(core, "shutdown", None)
+        if not callable(shutdown):
+            continue
+        try:
+            shutdown()
+            return
+        except Exception:
+            continue
+

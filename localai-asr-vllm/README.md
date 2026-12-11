@@ -18,25 +18,38 @@ qwen-asr 0.0.6 的 `streaming_transcribe()` 内部是同步的 `vllm.LLM.generat
 | batch | gRPC `AudioTranscription` / `Stream` | 4096 ctx、4 seqs、8-way batch、`gpu_memory_utilization=0.26` |
 | live | WebSocket `/vosk` | 2048 ctx、1 seq、2s chunk、`gpu_memory_utilization=0.20` |
 
-两个引擎已实测可在同一进程、同一张 V100 上共存（`BOTH_OK`）；但生产上 batch 已占满一张卡，live 挤不进去，所以最终采用**独立 worker 进程 + 第二张卡**：batch 卡约 10.4 GiB，live 卡约 6.4 GiB。
+两个引擎已实测可在同一进程、同一张 V100 上共存（`BOTH_OK`）；但生产上 batch 已占满一张卡，live 挤不进去，所以最终采用**独立 worker 进程 + 第二张卡**：batch 卡加载约 9 GiB、90 分钟高水位约 22 GiB；live 卡约 6 GiB。
 
-## 实测（V100，2026-12-11）
+## 实测（V100，2026-12-11，最终镜像）
 
 同一段 10 分钟会议音频（10×60s，silence split），与当前生产后端 `qwen3-asr-batched` 对比：
 
-| 路径 | 耗时 | 字符数 | 时间戳 |
-|---|---|---|---|
-| 当前 `qwen3-asr-batched`（transformers） | 26.5s | 2574 | 有 |
-| 本后端 batch（0.26、4 seqs、8-way、forced aligner） | **29.0s** | **2633** | 有（209 段） |
-| 本后端 batch，不加载 aligner | 26.2s | 2633 | 无 |
-| 本后端 batch，90 分钟长音频 | **210.9s** | 23817 | 有（1874 段） |
-| 本后端 batch，8 并发×60s | **19.0s** | 8×268 | 有 |
+| 场景 | 当前 `qwen3-asr-batched` | 本后端 |
+|---|---|---|
+| 10 分钟（带 aligner/时间戳） | 26.5s / 2574 字 | **15.9s / 2633 字 / 209 段** |
+| 90 分钟长音频 | 约 238.5s（9×26.5 估算） | **130.6s / 23819 字 / 1872 段** |
+| 8 并发 × 60s | — | **9.0s / 8×268 字** |
+| 30s M4A（ffmpeg 回退） | — | 11.5s / 147 字 / 12 段 |
+| 30s 热态 | 8.0s | **约 4.0s** |
 
-- 30s 音频：冷启动 11.1s，热态 **3.87s**（当前后端 8.0s）。
-- 模型加载：batch + aligner **48.3s**；live worker 后台另约 30s。
-- live：`/vosk` 2s chunk；首包冷启动 6.1s，稳态 **0.32–0.75s**；30s 音频总处理 14.0s。
-- 显存：batch GPU1 26.6 GiB used（基线 16.0，引擎约 10.4）；live GPU2 25.2 GiB used（基线 19.4，约 5.8）。两卡自动选择。
-- 结论：带时间戳的 batch 比当前慢约 9%，但 30s 热态快 2 倍、10 分钟文本更完整、live 同后端可用；不带时间戳时与当前持平。
+- batch 配置：0.26、8 seqs、8-way 入队、`max_num_batched_tokens=4096`、forced aligner。
+- 模型加载：batch + aligner **58s**；live worker 后台另约 30s。
+- live：`/vosk` 2s chunk；首包冷启动 6.5s，稳态 **0.4–0.7s**；30s 音频总处理 14.5s。
+- SSE `stream=true`：delta + done（含 segments），30s 3.9s。
+- `Free` 后 GPU0/GPU2 都回到 0 MiB，无孤儿 `EngineCore`/`live_worker`；重新 LoadModel 58s。
+
+### 显存（最终实测）
+
+| 阶段 | batch 卡 | live 卡 | 说明 |
+|---|---|---|---|
+| 刚加载 | 8.9 GiB | 5.9 GiB | batch = 父进程 2.15 + EngineCore 5.95 |
+| 10 分钟请求后 | 18.2 GiB | 5.9 GiB | 父进程 7.1 + EngineCore 11.0（PyTorch reserved 高水位） |
+| 90 分钟请求后 | 21.7 GiB | 5.9 GiB | 父进程 4.28 + EngineCore 17.44；之后 10 分钟请求保持 21.7，不继续增长 |
+| **两卡合计最坏** | **约 27.6 GiB** | | 单卡 32 GiB 需 ≥28 GiB 空闲，当前机器不满足 |
+
+- 镜像 11.4 GB 只是运行时（CUDA/torch/vLLM/依赖）；模型 4.4 GB 在 `/models`，不计入镜像。运行时每个引擎是一份 FP16 1.7B 权重（约 3.87 GiB），没有量化。
+- `gpu_memory_utilization=0.26` **不是硬上限**：vLLM 的 KV/encoder/激活 + PyTorch reserved 会到 18–22 GiB；这是稳定高水位，不是持续泄漏（连续 10 分钟不再增长，Free 后归零）。
+- 单卡方案需要重新压测；按当前高水位，batch+live 同卡约 28 GiB，不能按早期估算的 14–16 GiB 规划。
 
 ## 构建
 
@@ -84,19 +97,28 @@ IMAGE=ghcr.io/xyonium/meeting-asr-vllm-backend:main ./install.sh
 
 ```yaml
 - gpu:auto
+- live_gpu:auto
+- live_mode:preload          # preload | lazy | off
 - batch_gpu_memory_utilization:0.26
 - batch_max_model_len:4096
-- batch_max_num_seqs:4
+- batch_max_num_seqs:8
 - batch_max_new_tokens:1024
 - batch_max_inference_batch_size:8
+- batch_vllm_max_num_batched_tokens:4096
 - live_gpu_memory_utilization:0.20
 - live_max_model_len:2048
 - live_max_num_seqs:1
 - live_max_new_tokens:128
 - live_chunk_size_sec:2.0
 - live_worker_port:2710
+- live_vllm_max_num_batched_tokens:2048
 - forced_aligner:Qwen/Qwen3-ForcedAligner-0.6B
 - stream_port:2703
+```
+
+- `live_mode:off`：只加载 batch，省 live 卡约 6 GiB；`lazy`：首个 WS 连接才加载 live（首连等待约 30–60s）；`preload` 默认。
+- `batch_vllm_*` / `live_vllm_*` 会去掉前缀后原样传给 `vllm.LLM`（如 `max_num_batched_tokens`、`enable_sleep_mode`）。
+- 旧 `QWEN_ASR_CHUNK_SEC` / `QWEN_ASR_CHUNK_SEARCH_SEC` / `QWEN_ASR_CHUNK_MIN_SEC` 环境变量仍可用，也可用同名 option 覆盖。
 ```
 
 `gpu:auto` 会在 `import vllm` 之前为 batch 选 free 最大且 ≥15 GiB 的卡，再为 live 选另一张 ≥7 GiB 的卡；`gpu:1` 只固定 batch 卡；live worker 有独立的 `CUDA_VISIBLE_DEVICES`。
@@ -163,26 +185,31 @@ curl -F "file=@/tmp/clip30.wav" -F "model=qwen3-asr-vllm" -F "language=zh" \
 
 ## 已知问题
 
-- live 首包冷启动 ~6–7s（vLLM 第一次 `streaming_transcribe` 的编译/预热）；之后 0.3–0.75s。可在 `live_worker` load 后加静音 warmup，暂未做。
-- batch 带对齐器比当前 transformers 后端慢约 9%（29.0s vs 26.5s，10 分钟）；不加载对齐器 26.2s。时间戳精度/209 段已对齐。
-- LocalAI 的 `HF_HOME` 值可能带单引号（`'/models'`），`run.sh` 已去引号并设置 `HF_HUB_CACHE`；如果换环境，确认 HF 缓存目录与 `HF_HOME` 一致。
-- 后端以 LocalAI 的非特权用户运行，`HOME` 只读；`run.sh` 把 `HOME`/flashinfer/triton/vLLM 缓存指到 `/tmp`。
-- `install.sh` 需要发布 2703/tcp（compose 里加 `2703:2703`）才能让 ExApp 连 `/vosk`；当前容器只发布了 8080。
-- aligner 用 `local_files_only=True`；强制对齐器缓存缺失时快速失败，不会静默下载。
+- live 首包冷启动 6–7s（第一次 `streaming_transcribe`）；稳态 0.4–0.7s。可加静音 warmup，未默认开启。
+- batch 长音频高水位 18–22 GiB，`gpu_memory_utilization` 不封顶激活/allocator；选卡时按 22 GiB 余量规划，不要按加载时的 9 GiB。
+- `meeting-ui` 仍指向 `LOCALAI_ASR_MODEL=qwen3-asr-batched`；切换成 `qwen3-asr-vllm` 并重建/重启该容器。
+- compose 还没发布 `2703:2703`，ExApp 暂时只能在容器内访问 `/vosk`。
+- 量化：V100 上 GPTQ int4 技术上 min capability 60 可加载，但没有官方 Qwen3-ASR 量化权重，音频塔仍需 FP16，要自建校准集 + WER；AWQ/Marlin/INT8 W8A8 需要 SM75+，FP8 需要 SM89+。当前 FP16 是生产路径。
+- `live_mode` 支持 `preload`（默认）、`lazy`、`off`；`off` 可省 live 卡约 6 GiB，`lazy` 首连要等 live 加载，尚未做真实 ExApp 压测。
+- 子进程父死联动已加（worker 监视 ppid 并 kill 进程组）；未做 SIGKILL 故障注入演练。
+- `Health` 必须返回精确 `OK`（LocalAI 的 gRPC readiness 要求），不能带 live 状态后缀。
 
 ## 当前状态
 
-已实现并安装到 LocalAI：后端目录 `/backends/qwen-asr-vllm`，模型卡 `/models/qwen3-asr-vllm.yaml`，模型 `qwen3-asr-vllm` 可加载。
+最终镜像 11.4 GB 已安装到 LocalAI：`/backends/qwen-asr-vllm`，模型卡 `/models/qwen3-asr-vllm.yaml`，模型 `qwen3-asr-vllm` 已加载。
 
 已验证：
 
-- HTTP batch：30s（12 段时间戳）、600s（2633 字/209 段，26.4s）、90min（23817 字/1874 段，210.9s）；
+- HTTP batch：30s、600s（15.9s/2633 字/209 段）、90min（130.6s/23819 字/1872 段）、8 并发（9.0s，8/8 正常）、M4A；
 - SSE `stream=true`：delta + done（含 segments）；
-- WebSocket `/vosk`：config success、partial、8s `text`、eof final；稳态 0.3–0.75s；
-- 双卡自动选择：batch 一张卡，live worker 另一张卡；旧后端 `qwen3-asr-batched` 保留可回滚。
+- WebSocket `/vosk`：config success、partial、8s `text`、eof final；稳态 0.4–0.7s；
+- 生命周期：`Free` 后 GPU0/GPU2 归零、无孤儿；重新 LoadModel 正常；
+- `batch_vllm_*` / `live_vllm_*` 透传已生效（vLLM 日志确认 `max_num_batched_tokens=4096/2048`）；
+- 旧 `QWEN_ASR_CHUNK_SEC` / `_SEARCH_SEC` / `_MIN_SEC` 环境变量恢复；
+- `live_mode` / `live_gpu` / WS context 已实现；`live_mode=off` 可只跑 batch。
 
 尚未做：
 
-- `meeting-ui` 仍指向 `LOCALAI_ASR_MODEL=qwen3-asr-batched`；切换只需把该环境变量改成 `qwen3-asr-vllm` 并重建/重启该容器（旧模型保留回滚）。
-- compose 还没发布 `2703:2703`，ExApp 暂时只能在容器内访问 `/vosk`。
-- live 首次请求冷启动 6–7s（之后 0.3–0.75s）；可选 warmup 未做。
+- 切换 `meeting-ui` 的模型名；发布 2703；
+- `live_mode=lazy/off` 的真实 ExApp 压测；
+- 真实 90 分钟会议质量 A/B（当前是重复音频稳定性测试）。

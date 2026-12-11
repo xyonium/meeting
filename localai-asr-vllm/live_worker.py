@@ -13,8 +13,10 @@ import argparse
 import base64
 import json
 import os
+import signal
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -59,7 +61,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            _json(self, 200, {"ok": True, "loaded": STATE.engine is not None})
+            _json(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "loaded": STATE.engine is not None,
+                    "pid": os.getpid(),
+                },
+            )
         else:
             _json(self, 404, {"error": "not found"})
 
@@ -114,6 +124,7 @@ class Handler(BaseHTTPRequestHandler):
             state = STATE.engine.init_state(
                 language=body.get("language") or None,
                 chunk_size_sec=float(body.get("chunk_size_sec", 2.0)),
+                context=str(body.get("context") or ""),
             )
             sid = STATE.next_id
             STATE.next_id += 1
@@ -158,10 +169,32 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=self.server.shutdown, daemon=True).start()
 
 
+def _install_parent_watch() -> None:
+    """Kill our whole process group if the backend parent disappears.
+
+    The worker is started with ``start_new_session=True``, so it is a session
+    leader and its vLLM EngineCore child shares the process group.  Without
+    this, SIGKILLing the backend leaves both processes holding GPU memory.
+    """
+    parent = os.getppid()
+
+    def _watch() -> None:
+        while True:
+            if os.getppid() != parent:
+                try:
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
+                except Exception:
+                    os._exit(1)
+            time.sleep(2.0)
+
+    threading.Thread(target=_watch, daemon=True, name="parent-watch").start()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
+    _install_parent_watch()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.daemon_threads = True
     print(f"live worker listening on 127.0.0.1:{args.port}", file=sys.stderr)

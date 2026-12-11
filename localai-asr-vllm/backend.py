@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 """LocalAI gRPC backend for Qwen3-ASR, built on the official qwen-asr vLLM stack.
 
-Two engines, one process:
-
-* BatchEngine  -> AudioTranscription / AudioTranscriptionStream (60 s chunks,
-                  8-way batch, forced aligner timestamps)
-* LiveEngine   -> WebSocket /vosk (2 s chunks, per-connection streaming state)
-
-The engines are intentionally separate ``vllm.LLM`` instances.  qwen-asr's
-streaming API is synchronous and vLLM 0.14 has no usable priority scheduler,
-so sharing one engine would let an 8-way batch block live captions.  The cost
-is one extra copy of the 1.7B weights (~4 GiB); on a 96 GiB host that is the
-right trade.
+The batch engine lives in this process.  The live engine lives in a separate
+``live_worker.py`` process because vLLM has no per-engine device selection and
+the two engines usually need different GPUs.  Both are ``vllm.LLM`` instances;
+requests are routed to them by endpoint, but loading is controlled by
+``live_mode`` (preload / lazy / off), not by request arrival.
 """
 from __future__ import annotations
 
@@ -50,8 +44,7 @@ from config import (  # noqa: E402
 
 _ONE_DAY_IN_SECONDS = 60 * 60 * 24
 MAX_WORKERS = int(os.environ.get("PYTHON_GRPC_MAX_WORKERS", "8"))
-CHUNK_SEC = 60.0
-SINGLE_SHOT_MULT = 1.5
+_LIVE_STOP_TIMEOUT = 20.0
 
 
 def _segments_to_proto(merged_ts, granularity: str):
@@ -78,16 +71,82 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         self._live_error: str | None = None
         self._shutdown = threading.Event()
         self._load_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._live_generation = 0
         self._live_gpu: int | None = None
+        self._live_thread: threading.Thread | None = None
+        self._live_client = None  # LiveClient even while it is still loading
 
     # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
     def Health(self, request, context):
-        return backend_pb2.Reply(message=bytes("OK", "utf-8"))
+        # LocalAI's gRPC health check requires the exact message "OK"; any
+        # suffix (e.g. ";live=loading") makes LoadModel fail with
+        # "grpc service not ready".  Live status is logged instead.
+        return backend_pb2.Reply(message=b"OK")
+
+    def _stop_live(self, wait: bool = True) -> None:
+        """Stop the live worker, including one that is still in load()."""
+        with self._state_lock:
+            self._live_generation += 1
+            self._live_ready.clear()
+            client = self._live_client
+            self._live_client = None
+            self.live = None
+            thread = self._live_thread
+            self._live_thread = None
+        if client is not None:
+            try:
+                client.unload()
+            except Exception as err:  # noqa: BLE001
+                print(f"[WARN] live worker unload failed: {err}", file=sys.stderr)
+        if (
+            wait
+            and thread is not None
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=_LIVE_STOP_TIMEOUT)
+            if thread.is_alive():
+                print("[WARN] live load thread still alive after unload", file=sys.stderr)
+
+    def _start_live(self) -> None:
+        with self._state_lock:
+            if self.cfg is None:
+                return
+            if self.cfg.live_mode == "off":
+                self._live_ready.clear()
+                self._live_error = "live mode is off"
+                return
+            if self.live is not None:
+                return
+            if self._live_thread is not None and self._live_thread.is_alive():
+                return
+            self._live_ready.clear()
+            self._live_error = None
+            self._live_generation += 1
+            generation = self._live_generation
+            thread = threading.Thread(
+                target=self._load_live,
+                args=(generation,),
+                daemon=True,
+                name="live-load",
+            )
+            self._live_thread = thread
+            thread.start()
+
+    def _get_live(self):
+        """WS callback.  Starts the lazy live worker on the first connection."""
+        if (
+            self.cfg is not None
+            and self.cfg.live_mode == "lazy"
+            and self.live is None
+        ):
+            self._start_live()
+        return self.live
 
     def _load_live(self, generation: int):
+        client = None
         try:
             from live_client import LiveClient
 
@@ -96,28 +155,87 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 gpu_index=self._live_gpu if self._live_gpu is not None else 0,
                 port=self.cfg.live_worker_port,
             )
+            with self._state_lock:
+                if generation != self._live_generation or self._shutdown.is_set():
+                    return
+                self._live_client = client
+
             client.start()
             client.load()
-            if generation != self._live_generation or self._shutdown.is_set():
+            with self._state_lock:
+                stale = generation != self._live_generation or self._shutdown.is_set()
+                if not stale:
+                    self.live = client
+                    self._live_ready.set()
+            if stale:
                 client.unload()
                 return
-            self.live = client
-            self._live_ready.set()
             print(
                 f"live engine ready (worker pid={client.proc.pid if client.proc else '?'}, "
                 f"GPU{self._live_gpu})",
                 file=sys.stderr,
             )
+            threading.Thread(
+                target=self._monitor_live,
+                args=(client, generation),
+                daemon=True,
+                name="live-monitor",
+            ).start()
         except Exception as err:  # noqa: BLE001
-            self._live_error = str(err)
+            if client is not None:
+                try:
+                    client.unload()
+                except Exception:
+                    pass
+            with self._state_lock:
+                if generation == self._live_generation:
+                    self._live_error = str(err)
+                    self._live_ready.clear()
+                    self._live_client = None
+                    self.live = None
             print(f"[ERROR] live engine load failed: {err}", file=sys.stderr)
             import traceback
 
             traceback.print_exc(file=sys.stderr)
 
+    def _monitor_live(self, client, generation: int) -> None:
+        while not self._shutdown.is_set():
+            if generation != self._live_generation:
+                return
+            if not client.is_alive():
+                with self._state_lock:
+                    if generation == self._live_generation:
+                        self.live = None
+                        self._live_client = None
+                        self._live_ready.clear()
+                        self._live_error = "live worker exited unexpectedly"
+                print("[ERROR] live worker exited unexpectedly", file=sys.stderr)
+                return
+            time.sleep(2.0)
+
     def LoadModel(self, request, context):
         with self._load_lock:
+            batch = None
             try:
+                self._shutdown.clear()
+                # Stop the WS listener first so no new lazy live load can
+                # start while we are tearing down the old worker.
+                if self.ws is not None:
+                    try:
+                        self.ws.stop()
+                    except Exception:
+                        pass
+                    self.ws = None
+                # Stop both old engines before touching VRAM.  This also
+                # handles a live worker that is still inside load().
+                self._stop_live(wait=True)
+                if self.batch is not None:
+                    try:
+                        self.batch.unload()
+                    except Exception:
+                        pass
+                    self.batch = None
+
                 model_path, _local_only = resolve_model_reference(
                     request, "Qwen/Qwen3-ASR-1.7B"
                 )
@@ -129,59 +247,36 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 apply_gpu_choice(batch_gpu)
                 if batch_gpu is None:
                     batch_gpu = visible_gpu_index()
-                live_gpu = choose_live_gpu(batch_gpu)
+                live_gpu = choose_live_gpu(batch_gpu, cfg.live_gpu)
                 self._live_gpu = live_gpu
                 print(
-                    f"qwen-asr-vllm batch GPU{batch_gpu}, live GPU{live_gpu}",
+                    f"qwen-asr-vllm batch GPU{batch_gpu}, live GPU{live_gpu}, "
+                    f"live_mode={cfg.live_mode}",
                     file=sys.stderr,
                 )
 
                 from batch_engine import BatchEngine
 
-                if self.batch is not None:
-                    try:
-                        self.batch.unload()
-                    except Exception:
-                        pass
-                    self.batch = None
                 batch = BatchEngine(cfg.batch)
                 batch.load()
-                if self.live is not None:
-                    try:
-                        self.live.unload()
-                    except Exception:
-                        pass
-                    self.live = None
                 self.cfg = cfg
                 self.batch = batch
-
-                # Live engine loads in the background so LocalAI's LoadModel
-                # call is not held for two vLLM startups.  WS handlers wait on
-                # _live_ready before accepting audio.
-                self._shutdown.clear()
-                self._live_ready.clear()
                 self._live_error = None
-                self._live_generation += 1
-                threading.Thread(
-                    target=self._load_live,
-                    args=(self._live_generation,),
-                    daemon=True,
-                    name="live-load",
-                ).start()
 
                 from ws_vosk import start_ws_server
 
-                if self.ws is not None:
-                    self.ws.stop()
-                self.ws = start_ws_server(
-                    cfg.stream_host,
-                    cfg.stream_port,
-                    lambda: self.live,
-                    self._live_ready,
-                    lambda: self._live_error,
-                    chunk_size_sec=cfg.live_chunk_size_sec,
-                    max_segment_sec=cfg.live_max_segment_sec,
-                )
+                if cfg.live_mode != "off":
+                    self.ws = start_ws_server(
+                        cfg.stream_host,
+                        cfg.stream_port,
+                        self._get_live,
+                        self._live_ready,
+                        lambda: self._live_error,
+                        chunk_size_sec=cfg.live_chunk_size_sec,
+                        max_segment_sec=cfg.live_max_segment_sec,
+                    )
+                if cfg.live_mode == "preload":
+                    self._start_live()
                 print(
                     f"qwen-asr-vllm loaded; WS /vosk on {cfg.stream_host}:{cfg.stream_port}",
                     file=sys.stderr,
@@ -191,37 +286,51 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 import traceback
 
                 traceback.print_exc(file=sys.stderr)
+                try:
+                    if self.ws is not None:
+                        self.ws.stop()
+                except Exception:
+                    pass
+                self.ws = None
+                self._stop_live(wait=True)
+                if batch is not None:
+                    try:
+                        batch.unload()
+                    except Exception:
+                        pass
+                self.batch = None
+                self.cfg = None
                 return backend_pb2.Result(success=False, message=str(err))
         return backend_pb2.Result(success=True, message="Model loaded successfully")
 
     def Free(self, request, context):
-        self._shutdown.set()
-        self._live_generation += 1
-        if self.ws is not None:
-            try:
-                self.ws.stop()
-            except Exception:
-                pass
-            self.ws = None
-        if self.batch is not None:
-            try:
-                self.batch.unload()
-            except Exception:
-                pass
-            self.batch = None
-        if self.live is not None:
-            try:
-                self.live.unload()
-            except Exception:
-                pass
-            self.live = None
-        self._live_ready.clear()
-        return backend_pb2.Result(success=True, message="Model unloaded")
+        with self._load_lock:
+            self._shutdown.set()
+            self._live_generation += 1
+            if self.ws is not None:
+                try:
+                    self.ws.stop()
+                except Exception:
+                    pass
+                self.ws = None
+            self._stop_live(wait=True)
+            if self.batch is not None:
+                try:
+                    self.batch.unload()
+                except Exception:
+                    pass
+                self.batch = None
+            self.cfg = None
+            self._live_ready.clear()
+            return backend_pb2.Result(success=True, message="Model unloaded")
 
     # ------------------------------------------------------------------
     # batch
     # ------------------------------------------------------------------
     def _prepare(self, request):
+        cfg = self.cfg
+        if cfg is None:
+            raise RuntimeError("model not loaded")
         audio_path = request.dst
         if not audio_path or not os.path.exists(audio_path):
             raise FileNotFoundError(f"Audio file not found: {audio_path}")
@@ -232,10 +341,16 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         granularities = list(request.timestamp_granularities or [])
         granularity = "word" if "word" in granularities else "segment"
         wav, sr = read_mono_16k(audio_path)
-        if len(wav) <= CHUNK_SEC * SINGLE_SHOT_MULT * sr:
+        if len(wav) <= cfg.chunk_sec * cfg.single_shot_mult * sr:
             pieces = [(wav, sr)]
         else:
-            pieces = split_at_silence(wav, sr, chunk_sec=CHUNK_SEC)
+            pieces = split_at_silence(
+                wav,
+                sr,
+                chunk_sec=cfg.chunk_sec,
+                search_sec=cfg.chunk_search_sec,
+                min_sec=cfg.chunk_min_sec,
+            )
         return language, context_text, granularity, wav, sr, pieces
 
     def _merge_ts(self, pieces, results):
@@ -281,7 +396,9 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             import traceback
 
             traceback.print_exc(file=sys.stderr)
-            return backend_pb2.TranscriptResult(segments=[], text="")
+            if isinstance(err, FileNotFoundError):
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(err))
+            context.abort(grpc.StatusCode.INTERNAL, f"transcription failed: {err}")
 
     def AudioTranscriptionStream(self, request, context):
         """SSE path for LocalAI ``stream=true``.
@@ -327,7 +444,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
             import traceback
 
             traceback.print_exc(file=sys.stderr)
-            context.abort(grpc.StatusCode.INTERNAL, str(err))
+            context.abort(grpc.StatusCode.INTERNAL, f"transcription failed: {err}")
 
     def AudioTranscriptionLive(self, request_iterator, context):
         """Native gRPC live RPC.

@@ -74,16 +74,10 @@ RUN mkdir -p /backend/lib && \
           /backend/lib/ && \
     ls -l /backend/lib
 
-# ffmpeg for M4A/AAC and video audio extraction.  Put it under /backend/bin;
-# run.sh prepends that directory to PATH at runtime.
-RUN mkdir -p /backend/bin && \
-    if command -v ffmpeg >/dev/null 2>&1; then \
-      cp "$(command -v ffmpeg)" /backend/bin/ffmpeg; \
-    else \
-      /backend/venv/bin/python -c "import tarfile,urllib.request; urllib.request.urlretrieve('https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz','/tmp/ff.tar.xz'); tarfile.open('/tmp/ff.tar.xz','r:xz').extractall('/tmp')" && \
-      cp /tmp/ffmpeg-*-amd64-static/ffmpeg /backend/bin/ffmpeg && \
-      rm -rf /tmp/ffmpeg-*-amd64-static /tmp/ff.tar.xz; \
-    fi && chmod 0755 /backend/bin/ffmpeg
+# ffmpeg for M4A/AAC.  LocalAI's runtime already ships /usr/bin/ffmpeg; do
+# not download a 77 MB static binary at build time (that URL stalls builds).
+# If a deployment lacks it, set FFMPEG_BIN or install it in the runtime.
+RUN mkdir -p /backend/bin
 
 # Backend code (replaces the base's transformers backend.py).
 COPY backend.py audio_utils.py config.py engine_base.py batch_engine.py live_engine.py live_client.py live_worker.py ws_vosk.py /backend/

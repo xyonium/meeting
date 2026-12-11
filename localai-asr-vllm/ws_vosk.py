@@ -53,6 +53,7 @@ class VoskSession:
         self.max_segment_sec = float(max_segment_sec)
         self.sample_rate: int = SAMPLE_RATE
         self.language: str | None = None
+        self.context: str = ""
         self.closed: bool = False
         self._state: Any = None
         self._segment_samples: int = 0
@@ -62,6 +63,7 @@ class VoskSession:
         self._state = self.engine.init_state(
             language=self.language,
             chunk_size_sec=self.chunk_size_sec,
+            context=self.context,
         )
         self._segment_samples = 0
         self._last_partial = ""
@@ -103,6 +105,10 @@ class VoskSession:
             else:
                 cleaned = str(raw_lang).strip()
                 self.language = normalize_language(cleaned) if cleaned else None
+
+        if "context" in cfg or "prompt" in cfg:
+            raw_ctx = cfg.get("context", cfg.get("prompt", ""))
+            self.context = str(raw_ctx).strip() if raw_ctx is not None else ""
 
         # A mid-stream config (e.g. live_transcription.set_language) must take
         # effect immediately; the old state carries the old prompt/language.
@@ -287,6 +293,11 @@ def start_ws_server(
             conns.add(websocket)
         session: VoskSession | None = None
         try:
+            # Trigger lazy live loading before blocking in _wait_for_ready.
+            try:
+                live_getter()
+            except Exception:
+                pass
             engine, err = _wait_for_ready(
                 live_getter,
                 ready_event,

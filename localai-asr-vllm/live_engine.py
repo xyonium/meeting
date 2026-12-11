@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from engine_base import EngineConfig
+from engine_base import EngineConfig, shutdown_vllm_model
 
 
 def _empty_cuda_cache() -> None:
@@ -76,12 +76,18 @@ class LiveEngine:
             raise RuntimeError("LiveEngine is not loaded")
         return self._model
 
-    def init_state(self, language: str | None, chunk_size_sec: float) -> Any:
+    def init_state(
+        self,
+        language: str | None,
+        chunk_size_sec: float,
+        context: str = "",
+    ) -> Any:
         """Create a per-connection streaming state."""
         with self._lock:
             model = self._require_model()
             return model.init_streaming_state(
                 language=language or "",
+                context=context or "",
                 chunk_size_sec=chunk_size_sec,
             )
 
@@ -105,6 +111,8 @@ class LiveEngine:
         with self._lock:
             if self._model is None:
                 return
+            model = self._model
             self._model = None
+            shutdown_vllm_model(model)
             gc.collect()
             _empty_cuda_cache()

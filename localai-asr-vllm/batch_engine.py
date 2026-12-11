@@ -20,11 +20,12 @@ from __future__ import annotations
 from concurrent.futures import Future, InvalidStateError
 import gc
 import queue
+import sys
 import threading
 import time
 from typing import Any
 
-from engine_base import BatchItem, BatchResult, EngineConfig
+from engine_base import BatchItem, BatchResult, EngineConfig, shutdown_vllm_model
 
 _STOP = object()
 _BATCH_WAIT_SEC = 0.030
@@ -156,31 +157,56 @@ class BatchEngine:
         return [fut.result() for fut in futures]
 
     def unload(self) -> None:
-        """Stop the worker, drop the model, and release GPU memory safely."""
+        """Stop the worker, fail queued requests, and shut down EngineCore."""
         with self._lifecycle_lock:
             with self._queue_lock:
                 q = self._queue
                 self._queue = None
-                if q is not None:
-                    q.put(_STOP)
+            if q is not None:
+                # Futures already queued must fail immediately; otherwise a
+                # request waits up to 900 s after LocalAI unloads the model.
+                while True:
+                    try:
+                        pending = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if pending is _STOP:
+                        continue
+                    try:
+                        _, fut = pending
+                        _set_future_exception(
+                            fut, RuntimeError("batch engine unloaded")
+                        )
+                    except Exception:
+                        pass
+                q.put(_STOP)
 
             worker = self._worker
             self._worker = None
-            had_model = self._model is not None
+            model = self._model
+            self._model = None
 
             if worker is not None and worker is not threading.current_thread():
                 worker.join(timeout=_UNLOAD_TIMEOUT_SEC)
+                if worker.is_alive():
+                    print(
+                        "[WARN] batch worker alive after unload timeout; "
+                        "shutting down its EngineCore",
+                        file=sys.stderr,
+                    )
 
-            self._model = None
-            if had_model or q is not None or worker is not None:
-                gc.collect()
-                try:
-                    import torch
+            # Dropping the Python reference is not enough for vLLM 0.14:
+            # EngineCore runs in a child process.  Explicit shutdown is a
+            # best-effort, version-specific call (see engine_base).
+            shutdown_vllm_model(model)
+            gc.collect()
+            try:
+                import torch
 
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def _worker_loop(self, model: Any, q: queue.Queue[Any]) -> None:
         try:

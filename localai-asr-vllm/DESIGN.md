@@ -95,6 +95,13 @@ LocalAI
 
 这样 10 分钟 10 块一次进引擎，达到实测 26.5s。不要退回“每 30s 一块、逐块调用”的官方 serve 路径（实测 83.4s）。
 
+### 3.4 live_mode、vLLM 透传与分块参数
+
+- `live_mode: preload`（默认）在模型加载后后台起 live；`lazy` 在第一个 `/vosk` 连接时起；`off` 只跑 batch，省 live 卡约 6 GiB。
+- `batch_vllm_<key>` / `live_vllm_<key>` 去掉前缀后进入 `EngineConfig.extra`，原样传给 `vllm.LLM`；模型卡已用 `max_num_batched_tokens=4096/2048`，后续 `enable_sleep_mode` 等也走同一通道。
+- `QWEN_ASR_CHUNK_SEC` / `_SEARCH_SEC` / `_MIN_SEC` 恢复为环境变量，同时支持同名模型卡 option。
+- `live_mode=lazy/off` 尚未做真实 ExApp 压测；默认 `preload` 是延迟优先。
+
 ## 4. 接口
 
 ### 4.1 EngineConfig
@@ -298,13 +305,16 @@ artifacts:
 - 3 段带专名/数字的短音频（边界/时间戳）；
 - M4A 手机录音（解码）。
 
-### 10.4 实测结果（2026-12-11，V100）
+### 10.4 实测结果（2026-12-11，V100，最终镜像）
 
-- batch 0.26/4 seqs + aligner：600s 音频 **29.0s / 2633 字 / 209 段**；不加载 aligner 26.2s。当前生产 26.5s / 2574 字。
-- 30s 热态 3.87s（当前 8.0s）；冷态 11.1s。
-- live worker（GPU2，0.20）：首包冷 6.1s，稳态 0.32–0.75s；30s 流 14.0s。
-- 显存：batch GPU1 26.6 GiB used，live GPU2 25.2 GiB used；自动分卡成功。
-- 90 分钟长音频：**210.9s / 23817 字 / 1874 段**，无 OOM；按当前后端 9×26.5s≈238.5s 估算，长音频反而更快。
+- batch 0.26/8 seqs + aligner + `max_num_batched_tokens=4096`：600s 音频 **15.9s / 2633 字 / 209 段**；当前生产 26.5s / 2574 字。
+- 90 分钟长音频：**130.6s / 23819 字 / 1872 段**。
+- 8 并发×60s：**9.0s，8/8 均 268 字**。
+- 30s 热态约 4.0s（当前 8.0s）；M4A 30s 11.5s。
+- 模型加载：batch+aligner **58s**；live worker 后台约 30s。
+- live worker（GPU2，0.20）：首包冷 6.5s，稳态 0.4–0.7s；30s 流 14.5s。
+- 显存：batch 卡刚加载 8.9 GiB、10 分钟后 18.2 GiB、90 分钟后 **21.7 GiB**（父 4.28 + EngineCore 17.44）；live 卡 **5.9 GiB**；两卡最坏约 **27.6 GiB**。`gpu_memory_utilization` 不是硬上限，长音频高水位需按 22 GiB 规划；Free 后 GPU 归零。
+- 生命周期：Free/重载验证无孤儿；`batch_vllm_*`/`live_vllm_*` 透传生效；错误音频返回 gRPC INTERNAL（HTTP 500），不再 200 空文本。
 - 关键坑：LocalAI 的 `HF_HOME` 值可能带单引号（`'/models'`），而 hub 0.36 默认 `$HF_HOME/hub`；`run.sh` 现在会去引号并设置 `HF_HUB_CACHE`。aligner 用 `local_files_only=True`，缓存缺失时快速失败而不是网络挂起。
 
 ## 11. 实施顺序与分工

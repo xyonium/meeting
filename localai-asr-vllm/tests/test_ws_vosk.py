@@ -35,7 +35,12 @@ class _FakeEngine:
         self._next_id = 0
         self._feed_idx = 0
 
-    def init_state(self, language: str | None, chunk_size_sec: float) -> _FakeState:
+    def init_state(
+        self,
+        language: str | None,
+        chunk_size_sec: float,
+        context: str = "",
+    ) -> _FakeState:
         self._next_id += 1
         self.init_calls.append((language, chunk_size_sec))
         return _FakeState(self._next_id, language, chunk_size_sec)
