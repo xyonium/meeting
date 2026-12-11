@@ -1,0 +1,9 @@
+# Pinned to the official qwen-asr vLLM image's stack.
+# vLLM 0.14.0 itself pins torch==2.9.1, torchvision==0.24.1, torchaudio==2.9.1.
+torch==2.9.1
+torchvision==0.24.1
+torchaudio==2.9.1
+vllm==0.14.0
+
+# Vosk WebSocket sidecar (websockets.sync.server).
+websockets>=12,<16

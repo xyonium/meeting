@@ -1,0 +1,104 @@
+name: build-asr-vllm-backend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "localai-asr-vllm/**"
+      - ".github/workflows/build-asr-vllm-backend.yml"
+    tags: ["asr-vllm-backend-v*"]
+  pull_request:
+    paths:
+      - "localai-asr-vllm/**"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}-asr-vllm-backend
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Python sources parse
+        run: |
+          cd localai-asr-vllm
+          python3 -m py_compile backend.py audio_utils.py config.py engine_base.py \
+            batch_engine.py live_engine.py live_client.py live_worker.py ws_vosk.py
+          bash -n run.sh
+          bash -n install.sh
+          echo "syntax OK"
+
+      - name: Unit tests
+        run: |
+          cd localai-asr-vllm
+          python3 -m pip install --user pytest numpy websockets
+          python3 -m pytest -q tests
+
+      # Base backend is ~9 GB; torch 2.9.1+cu128 + vLLM 0.14 add several GB.
+      # Standard runners are tight, so reclaim everything that is safe.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift /usr/local/.ghcup /opt/az /usr/lib/jvm
+          sudo docker image prune -af || true
+          df -h / | tail -1
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,format=short
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: localai-asr-vllm
+          platforms: linux/amd64
+          pull: true
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # LocalAI launches /backends/<name>/run.sh, so the files must be at the
+      # image root (the base is already a backend dir, not a full rootfs).
+      - name: Check image layout and versions
+        if: github.event_name != 'pull_request'
+        run: |
+          IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
+          CID=$(docker create "$IMG" /bin/true)
+          for f in backend.py batch_engine.py live_engine.py live_client.py live_worker.py ws_vosk.py audio_utils.py config.py engine_base.py run.sh; do
+            docker cp "$CID":/$f "/tmp/$f"
+            test -s "/tmp/$f"
+            echo "ok $f $(wc -c < /tmp/$f) bytes"
+          done
+          docker rm "$CID" >/dev/null
+          grep -q "class BackendServicer" /tmp/backend.py
+          grep -q "class BatchEngine" /tmp/batch_engine.py
+          grep -q "class LiveEngine" /tmp/live_engine.py
+          grep -q "start_ws_server" /tmp/ws_vosk.py
