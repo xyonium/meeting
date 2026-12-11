@@ -144,7 +144,7 @@ def _gpu_free_mib() -> list[tuple[int, int]]:
     return rows
 
 
-def choose_gpu(requested: str, min_free_mib: int = 15 * 1024) -> int | None:
+def choose_gpu(requested: str, min_free_mib: int = 22 * 1024) -> int | None:
     """Pick a physical GPU for both engines.
 
     - ``auto``: the GPU with the most free memory (must be >= min_free_mib).

@@ -166,15 +166,15 @@ class LiveEngine:
 | live（2048、1 seq） | 0.20 | **5.9 GiB** |
 | **两卡最坏合计** | | **约 27.6 GiB** |
 
-- batch 选一张 free ≥ 15 GiB 的卡；live 再选**另一张** free ≥ 7 GiB 的卡。两张卡分开后，batch 10 分钟实测 22.9s，live 2s chunk 稳态 0.3–0.7s。
+- batch 选一张 free ≥ 22 GiB 的卡（加载只要约 9 GiB，但长音频高水位 21.7 GiB）；live 再选**另一张** free ≥ 7 GiB 的卡。两张卡分开后，batch 10 分钟实测 15.9s，live 2s chunk 稳态 0.4–0.7s。
 - 如果找不到第二张卡，live 会退回 batch 卡，但大概率 OOM；日志会打印实际选择，运维据此调整。
-- 当前生产 GPU1（batch）与 GPU2（live）是合适的落点；如果 27B/其他模型占用变化，按 §5.2 重新选。
+- 当前安装 batch 在 GPU0、live 在 GPU2（auto 选空闲卡）；如果 27B/其他模型占用变化，按 §5.2 重新选。
 
 ### 5.2 GPU 选择
 
 `LoadModel` 在 **import vllm 之前**决定 `CUDA_VISIBLE_DEVICES`：
 
-1. 模型卡 `gpu:auto`（默认）：batch 选 free 最大且 ≥15 GiB 的卡；live 选另一张 ≥7 GiB 的卡；
+1. 模型卡 `gpu:auto`（默认）：batch 选 free 最大且 ≥22 GiB 的卡；live 选另一张 ≥7 GiB 的卡；
 2. `gpu:1`：显式指定 batch 卡，live 仍自动选另一张；
 3. 环境里已有 `CUDA_VISIBLE_DEVICES`：batch 尊重它，live worker 仍可显式覆盖到另一张卡。
 

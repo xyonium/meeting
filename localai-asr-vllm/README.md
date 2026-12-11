@@ -121,7 +121,7 @@ IMAGE=ghcr.io/xyonium/meeting-asr-vllm-backend:main ./install.sh
 - 旧 `QWEN_ASR_CHUNK_SEC` / `QWEN_ASR_CHUNK_SEARCH_SEC` / `QWEN_ASR_CHUNK_MIN_SEC` 环境变量仍可用，也可用同名 option 覆盖。
 ```
 
-`gpu:auto` 会在 `import vllm` 之前为 batch 选 free 最大且 ≥15 GiB 的卡，再为 live 选另一张 ≥7 GiB 的卡；`gpu:1` 只固定 batch 卡；live worker 有独立的 `CUDA_VISIBLE_DEVICES`。
+`gpu:auto` 会在 `import vllm` 之前为 batch 选 free 最大且 ≥22 GiB 的卡，再为 live 选另一张 ≥7 GiB 的卡；`gpu:1` 只固定 batch 卡；live worker 有独立的 `CUDA_VISIBLE_DEVICES`。
 
 ## WebSocket `/vosk`
 
