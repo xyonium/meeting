@@ -8,10 +8,10 @@ options:
     - gpu:auto
     - batch_gpu_memory_utilization:0.26
     - batch_max_model_len:4096
-    - batch_max_num_seqs:8
+    - batch_max_num_seqs:4
     - batch_vllm_max_num_batched_tokens:4096
     - batch_max_new_tokens:1024
-    - batch_max_inference_batch_size:8
+    - batch_max_inference_batch_size:4
     - live_gpu_memory_utilization:0.20
     - live_max_model_len:2048
     - live_max_num_seqs:1

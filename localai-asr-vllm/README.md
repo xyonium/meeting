@@ -15,41 +15,48 @@ qwen-asr 0.0.6 的 `streaming_transcribe()` 内部是同步的 `vllm.LLM.generat
 
 | 引擎 | 用途 | 关键参数（默认） |
 | :--- | :--- | :--- |
-| batch | gRPC `AudioTranscription` / `Stream` | 4096 ctx、4 seqs、8-way batch、`gpu_memory_utilization=0.26` |
+| batch | gRPC `AudioTranscription` / `Stream` | 4096 ctx、4 seqs、4-way batch、`gpu_memory_utilization=0.26` |
 | live | WebSocket `/vosk` | 2048 ctx、1 seq、2s chunk、`gpu_memory_utilization=0.20` |
 
-两个引擎已实测可在同一进程、同一张 V100 上共存（`BOTH_OK`）；但生产上 batch 已占满一张卡，live 挤不进去，所以最终采用**独立 worker 进程 + 第二张卡**：batch 卡加载约 9 GiB、90 分钟高水位约 22 GiB；live 卡约 6 GiB。
+两个引擎已实测可在同一进程、同一张 V100 上共存（`BOTH_OK`）；但生产上 batch 已占满一张卡，live 挤不进去，所以最终采用**独立 worker 进程 + 第二张卡**：batch 卡加载约 9 GiB、90 分钟高水位约 15 GiB（4 seq）；live 卡约 6 GiB。
 
-## 实测（V100，2026-12-11，最终镜像）
+## 实测（V100，2026-12-12，最终 4-seq 配置）
 
 同一段 10 分钟会议音频（10×60s，silence split），与当前生产后端 `qwen3-asr-batched` 对比：
 
-| 场景 | 当前 `qwen3-asr-batched` | 本后端 |
+| 场景 | 当前 `qwen3-asr-batched` | 本后端（4 seq） |
 |---|---|---|
-| 10 分钟（带 aligner/时间戳） | 26.5s / 2574 字 | **15.9s / 2633 字 / 209 段** |
-| 90 分钟长音频 | 约 238.5s（9×26.5 估算） | **130.6s / 23819 字 / 1872 段** |
-| 8 并发 × 60s | — | **9.0s / 8×268 字** |
+| 10 分钟（带 aligner/时间戳） | 26.5s / 2574 字 | **29.1s / 2633 字 / 209 段** |
+| 90 分钟长音频 | 约 238.5s（9×26.5 估算） | **203.4s / 23813 字 / 1875 段** |
+| 2 并发 × 60s | — | 14.8s |
 | 30s M4A（ffmpeg 回退） | — | 11.5s / 147 字 / 12 段 |
-| 30s 热态 | 8.0s | **约 4.0s** |
+| live | — | 首包冷 6.5s，稳态 **0.4–0.7s** |
 
-- batch 配置：0.26、8 seqs、8-way 入队、`max_num_batched_tokens=4096`、forced aligner。
-- 模型加载：batch + aligner **58s**；live worker 后台另约 30s。
-- live：`/vosk` 2s chunk；首包冷启动 6.5s，稳态 **0.4–0.7s**；30s 音频总处理 14.5s。
-- SSE `stream=true`：delta + done（含 segments），30s 3.9s。
-- `Free` 后 GPU0/GPU2 都回到 0 MiB，无孤儿 `EngineCore`/`live_worker`；重新 LoadModel 58s。
+### 并发/显存取舍（同一 90 分钟音频）
 
-### 显存（最终实测）
+| batch 配置 | 10 分钟 | 90 分钟 | 90 分钟峰值显存 | 说明 |
+|---|---:|---:|---:|---|
+| 2 seq / 2 in-flight | 38.1s | 未测 | ~11.0 GiB（10min） | 省显存，但比当前后端慢 |
+| **4 seq / 4 in-flight（当前）** | **29.1s** | **203.4s** | **14.9 GiB** | 内存/速度平衡 |
+| 8 seq / 8 in-flight | 15.9s | 130.6s | 21.7 GiB | 速度优先，需 batch 卡 ≥22 GiB 空闲 |
+
+- **8 并发不是必须**；2 seq 省不了多少（10min 约 11.0 vs 4 seq 12.0），但 10min 慢到 38.1s，比当前 26.5s 还慢。4 seq 是推荐默认：10min 略慢 10%，90min 反而快 15%，显存 15 GiB。
+- 2 并发/4 并发是**引擎的 batch 并发**（`batch_max_num_seqs`/`batch_max_inference_batch_size`）；不是 app 的 `LOCALAI_ASR_CONCURRENCY`。app 设 8 但引擎 4，只会排队，不会增加显存。
+- batch 配置：0.26、4 seqs、4-way in-flight、`max_num_batched_tokens=4096`、forced aligner。
+- 模型加载：batch + aligner **58s**；live worker 后台约 30s。
+
+### 显存（最终 4-seq 实测）
 
 | 阶段 | batch 卡 | live 卡 | 说明 |
-|---|---|---|---|
-| 刚加载 | 8.9 GiB | 5.9 GiB | batch = 父进程 2.15 + EngineCore 5.95 |
-| 10 分钟请求后 | 18.2 GiB | 5.9 GiB | 父进程 7.1 + EngineCore 11.0（PyTorch reserved 高水位） |
-| 90 分钟请求后 | 21.7 GiB | 5.9 GiB | 父进程 4.28 + EngineCore 17.44；之后 10 分钟请求保持 21.7，不继续增长 |
-| **两卡合计最坏** | **约 27.6 GiB** | | 单卡 32 GiB 需 ≥28 GiB 空闲，当前机器不满足 |
+|---|---:|---:|---|
+| 刚加载 | 8.9 GiB | 5.9 GiB | batch = 父进程 2.1 + EngineCore 5.9 |
+| 10 分钟请求后 | 12.0 GiB | 5.9 GiB | 父进程 3.15 + EngineCore 8.85 |
+| 90 分钟请求后 | **14.9 GiB** | 5.9 GiB | 父进程 3.15 + EngineCore 11.7 |
+| **两卡合计最坏** | **约 20.8 GiB** | | 4-seq 单卡约 15 GiB，可落在 16 GiB 空闲卡 |
 
-- 镜像 11.4 GB 只是运行时（CUDA/torch/vLLM/依赖）；模型 4.4 GB 在 `/models`，不计入镜像。运行时每个引擎是一份 FP16 1.7B 权重（约 3.87 GiB），没有量化。
-- `gpu_memory_utilization=0.26` **不是硬上限**：vLLM 的 KV/encoder/激活 + PyTorch reserved 会到 18–22 GiB；这是稳定高水位，不是持续泄漏（连续 10 分钟不再增长，Free 后归零）。
-- 单卡方案需要重新压测；按当前高水位，batch+live 同卡约 28 GiB，不能按早期估算的 14–16 GiB 规划。
+- 8-seq 配置的 90 分钟峰值为 21.7 GiB（父 4.28 + EngineCore 17.44），需要 ≥22 GiB 空闲；这也是把默认改为 4 seq 的原因。
+- `gpu_memory_utilization=0.26` **不是硬上限**：vLLM 的 KV/encoder/激活 + PyTorch reserved 会到 12–15 GiB（4 seq）；是稳定高水位，不是持续泄漏（连续请求不继续增长，Free 后归零）。
+- 镜像 11.4 GB 只是 CUDA/torch/vLLM 运行时；模型 4.4 GB 在 `/models`，FP16，没有量化。
 
 ## 构建
 
@@ -101,9 +108,9 @@ IMAGE=ghcr.io/xyonium/meeting-asr-vllm-backend:main ./install.sh
 - live_mode:preload          # preload | lazy | off
 - batch_gpu_memory_utilization:0.26
 - batch_max_model_len:4096
-- batch_max_num_seqs:8
+- batch_max_num_seqs:4
 - batch_max_new_tokens:1024
-- batch_max_inference_batch_size:8
+- batch_max_inference_batch_size:4
 - batch_vllm_max_num_batched_tokens:4096
 - live_gpu_memory_utilization:0.20
 - live_max_model_len:2048
@@ -121,7 +128,7 @@ IMAGE=ghcr.io/xyonium/meeting-asr-vllm-backend:main ./install.sh
 - 旧 `QWEN_ASR_CHUNK_SEC` / `QWEN_ASR_CHUNK_SEARCH_SEC` / `QWEN_ASR_CHUNK_MIN_SEC` 环境变量仍可用，也可用同名 option 覆盖。
 ```
 
-`gpu:auto` 会在 `import vllm` 之前为 batch 选 free 最大且 ≥22 GiB 的卡，再为 live 选另一张 ≥7 GiB 的卡；`gpu:1` 只固定 batch 卡；live worker 有独立的 `CUDA_VISIBLE_DEVICES`。
+`gpu:auto` 会在 `import vllm` 之前为 batch 选 free 最大且 ≥16 GiB 的卡，再为 live 选另一张 ≥7 GiB 的卡；`gpu:1` 只固定 batch 卡；live worker 有独立的 `CUDA_VISIBLE_DEVICES`。
 
 ## WebSocket `/vosk`
 
@@ -200,7 +207,7 @@ curl -F "file=@/tmp/clip30.wav" -F "model=qwen3-asr-vllm" -F "language=zh" \
 
 已验证：
 
-- HTTP batch：30s、600s（15.9s/2633 字/209 段）、90min（130.6s/23819 字/1872 段）、8 并发（9.0s，8/8 正常）、M4A；
+- HTTP batch：30s、600s（29.1s/2633 字/209 段）、90min（203.4s/23813 字/1875 段）、2 并发（14.8s）、M4A；
 - SSE `stream=true`：delta + done（含 segments）；
 - WebSocket `/vosk`：config success、partial、8s `text`、eof final；稳态 0.4–0.7s；
 - 生命周期：`Free` 后 GPU0/GPU2 归零、无孤儿；重新 LoadModel 正常；

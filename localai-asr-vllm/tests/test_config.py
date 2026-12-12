@@ -12,10 +12,10 @@ def test_parse_options_types():
 def test_backend_config_defaults():
     cfg = config.BackendConfig.from_options("/models/asr", [])
     assert cfg.batch.max_model_len == 4096
-    assert cfg.batch.max_inference_batch_size == 8
+    assert cfg.batch.max_inference_batch_size == 4
     assert cfg.live.max_model_len == 2048
     assert cfg.live.max_num_seqs == 1
-    assert cfg.batch.max_num_seqs == 8
+    assert cfg.batch.max_num_seqs == 4
     assert cfg.batch.gpu_memory_utilization == 0.26
     assert cfg.live.gpu_memory_utilization == 0.20
     assert cfg.stream_port == 2703

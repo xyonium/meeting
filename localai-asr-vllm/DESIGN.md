@@ -57,7 +57,7 @@ qwen-asr 0.0.6 的 `streaming_transcribe()` 内部就是同步的 `self.model.ge
 - 自己做优先级队列，保证 2s 的 live chunk 不被 8 路 batch 阻塞；
 - 自己处理 KV 共享与抢占。
 
-这是一次大重写，且 vLLM 0.14 的优先级调度能力有限。**两引擎的代价是每引擎一份 3.87 GiB 权重：加载约 15 GiB，长音频高水位两卡合计约 27.6 GiB；这台机器 96 GiB，付得起，但单卡需要约 28 GiB 空闲。**
+这是一次大重写，且 vLLM 0.14 的优先级调度能力有限。**两引擎的代价是每引擎一份 3.87 GiB 权重：4 seq 加载约 15 GiB、长音频两卡合计约 20.8 GiB；8 seq 最坏约 27.6 GiB。**
 
 已实测：同一进程内顺序加载两个 `vllm.LLM`（各 `gpu_memory_utilization=0.18`、`max_model_len=2048`、`max_num_seqs=1`）在 V100 上成功，`BOTH_OK`。**但 vLLM 没有 per-engine 的设备选择，两个引擎共享 `CUDA_VISIBLE_DEVICES`；在生产机上 batch 已占满一张卡时，live 再也挤不进去。** 因此最终实现把 live engine 放进独立 worker 进程（`live_worker.py`），由父进程用第二个 GPU 启动它；batch 仍在父进程。这样两张卡各自有足够余量，也顺带隔离了进程崩溃/锁竞争。
 
@@ -162,11 +162,11 @@ class LiveEngine:
 
 | 引擎 | gpu_memory_utilization | 预估 |
 | :--- | ---: | ---: |
-| batch（4096、8 seqs、4096 batched tokens）+ aligner | 0.26 | 加载 8.9 GiB / 长音频高水位 **21.7 GiB** |
+| batch（4096、4 seqs、4096 batched tokens）+ aligner | 0.26 | 加载 8.9 GiB / 长音频高水位 **14.9 GiB** |
 | live（2048、1 seq） | 0.20 | **5.9 GiB** |
-| **两卡最坏合计** | | **约 27.6 GiB** |
+| **两卡最坏合计** | | **约 20.8 GiB** |
 
-- batch 选一张 free ≥ 22 GiB 的卡（加载只要约 9 GiB，但长音频高水位 21.7 GiB）；live 再选**另一张** free ≥ 7 GiB 的卡。两张卡分开后，batch 10 分钟实测 15.9s，live 2s chunk 稳态 0.4–0.7s。
+- batch 选一张 free ≥ 16 GiB 的卡（4 seq 长音频高水位 14.9 GiB）；如果切 8 seq 则要 ≥22 GiB。live 再选**另一张** free ≥ 7 GiB 的卡。4 seq 下 10 分钟实测 29.1s，live 2s chunk 稳态 0.4–0.7s。
 - 如果找不到第二张卡，live 会退回 batch 卡，但大概率 OOM；日志会打印实际选择，运维据此调整。
 - 当前安装 batch 在 GPU0、live 在 GPU2（auto 选空闲卡）；如果 27B/其他模型占用变化，按 §5.2 重新选。
 
@@ -174,7 +174,7 @@ class LiveEngine:
 
 `LoadModel` 在 **import vllm 之前**决定 `CUDA_VISIBLE_DEVICES`：
 
-1. 模型卡 `gpu:auto`（默认）：batch 选 free 最大且 ≥22 GiB 的卡；live 选另一张 ≥7 GiB 的卡；
+1. 模型卡 `gpu:auto`（默认）：batch 选 free 最大且 ≥16 GiB 的卡（8 seq 需 ≥22）；live 选另一张 ≥7 GiB 的卡；
 2. `gpu:1`：显式指定 batch 卡，live 仍自动选另一张；
 3. 环境里已有 `CUDA_VISIBLE_DEVICES`：batch 尊重它，live worker 仍可显式覆盖到另一张卡。
 
@@ -195,7 +195,7 @@ options:
   - batch_max_model_len:4096
   - batch_max_num_seqs:4
   - batch_max_new_tokens:1024
-  - batch_max_inference_batch_size:8
+  - batch_max_inference_batch_size:4
   - live_gpu_memory_utilization:0.20
   - live_max_model_len:2048
   - live_max_num_seqs:1
@@ -307,13 +307,13 @@ artifacts:
 
 ### 10.4 实测结果（2026-12-11，V100，最终镜像）
 
-- batch 0.26/8 seqs + aligner + `max_num_batched_tokens=4096`：600s 音频 **15.9s / 2633 字 / 209 段**；当前生产 26.5s / 2574 字。
-- 90 分钟长音频：**130.6s / 23819 字 / 1872 段**。
-- 8 并发×60s：**9.0s，8/8 均 268 字**。
+- batch 0.26/4 seqs + aligner + `max_num_batched_tokens=4096`：600s 音频 **29.1s / 2633 字 / 209 段**；当前生产 26.5s / 2574 字。8 seq 为 15.9s。
+- 90 分钟长音频：4 seq **203.4s / 23813 字 / 1875 段**；8 seq 130.6s。
+- 2 并发×60s：14.8s；8 并发在 8 seq 下 9.0s。
 - 30s 热态约 4.0s（当前 8.0s）；M4A 30s 11.5s。
 - 模型加载：batch+aligner **58s**；live worker 后台约 30s。
 - live worker（GPU2，0.20）：首包冷 6.5s，稳态 0.4–0.7s；30s 流 14.5s。
-- 显存：batch 卡刚加载 8.9 GiB、10 分钟后 18.2 GiB、90 分钟后 **21.7 GiB**（父 4.28 + EngineCore 17.44）；live 卡 **5.9 GiB**；两卡最坏约 **27.6 GiB**。`gpu_memory_utilization` 不是硬上限，长音频高水位需按 22 GiB 规划；Free 后 GPU 归零。
+- 显存：4 seq 下 batch 卡刚加载 8.9 GiB、10 分钟后 12.0 GiB、90 分钟后 **14.9 GiB**（父 3.15 + EngineCore 11.7）；live 卡 **5.9 GiB**；两卡最坏约 **20.8 GiB**。8 seq 为 18.2/21.7 GiB。`gpu_memory_utilization` 不是硬上限；Free 后 GPU 归零。
 - 生命周期：Free/重载验证无孤儿；`batch_vllm_*`/`live_vllm_*` 透传生效；错误音频返回 gRPC INTERNAL（HTTP 500），不再 200 空文本。
 - 关键坑：LocalAI 的 `HF_HOME` 值可能带单引号（`'/models'`），而 hub 0.36 默认 `$HF_HOME/hub`；`run.sh` 现在会去引号并设置 `HF_HUB_CACHE`。aligner 用 `local_files_only=True`，缓存缺失时快速失败而不是网络挂起。
 

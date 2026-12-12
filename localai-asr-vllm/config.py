@@ -104,9 +104,9 @@ class BackendConfig:
         cfg.batch = engine("batch_", {
             "gpu_memory_utilization": 0.26,
             "max_model_len": 4096,
-            "max_num_seqs": 8,
+            "max_num_seqs": 4,
             "max_new_tokens": 1024,
-            "max_inference_batch_size": 8,
+            "max_inference_batch_size": 4,
         })
         cfg.live = engine("live_", {
             "gpu_memory_utilization": 0.20,
@@ -144,7 +144,7 @@ def _gpu_free_mib() -> list[tuple[int, int]]:
     return rows
 
 
-def choose_gpu(requested: str, min_free_mib: int = 22 * 1024) -> int | None:
+def choose_gpu(requested: str, min_free_mib: int = 16 * 1024) -> int | None:
     """Pick a physical GPU for both engines.
 
     - ``auto``: the GPU with the most free memory (must be >= min_free_mib).
