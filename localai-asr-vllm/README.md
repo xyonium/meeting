@@ -194,8 +194,8 @@ curl -F "file=@/tmp/clip30.wav" -F "model=qwen3-asr-vllm" -F "language=zh" \
 
 - live 首包冷启动 6–7s（第一次 `streaming_transcribe`）；稳态 0.4–0.7s。可加静音 warmup，未默认开启。
 - batch 长音频高水位 18–22 GiB，`gpu_memory_utilization` 不封顶激活/allocator；选卡时按 22 GiB 余量规划，不要按加载时的 9 GiB。
-- `meeting-ui` 仍指向 `LOCALAI_ASR_MODEL=qwen3-asr-batched`；切换成 `qwen3-asr-vllm` 并重建/重启该容器。
-- compose 还没发布 `2703:2703`，ExApp 暂时只能在容器内访问 `/vosk`。
+- `meeting-ui` 已切到 `LOCALAI_ASR_MODEL=qwen3-asr-vllm` / `LOCALAI_ASR_CONCURRENCY=4`；2703 已发布。
+- Arcane 的 `meeting` 项目不是 GitOps-managed（`gitops_managed_by=null`），本次是直接改 project compose 并用 `docker compose -p meeting` 重建；以后 Arcane 若重新导入/覆盖，需要再同步这份 compose。
 - 量化：V100 上 GPTQ int4 技术上 min capability 60 可加载，但没有官方 Qwen3-ASR 量化权重，音频塔仍需 FP16，要自建校准集 + WER；AWQ/Marlin/INT8 W8A8 需要 SM75+，FP8 需要 SM89+。当前 FP16 是生产路径。
 - `live_mode` 支持 `preload`（默认）、`lazy`、`off`；`off` 可省 live 卡约 6 GiB，`lazy` 首连要等 live 加载，尚未做真实 ExApp 压测。
 - 子进程父死联动已加（worker 监视 ppid 并 kill 进程组）；未做 SIGKILL 故障注入演练。
@@ -217,6 +217,6 @@ curl -F "file=@/tmp/clip30.wav" -F "model=qwen3-asr-vllm" -F "language=zh" \
 
 尚未做：
 
-- 切换 `meeting-ui` 的模型名；发布 2703；
 - `live_mode=lazy/off` 的真实 ExApp 压测；
-- 真实 90 分钟会议质量 A/B（当前是重复音频稳定性测试）。
+- 真实 90 分钟会议质量 A/B（当前是重复音频稳定性测试）；
+- WS 不刷新 LocalAI idle watchdog，长 live 会话需要 keepalive/超时配置。
