@@ -307,13 +307,11 @@ artifacts:
 
 ### 10.4 实测结果（2026-12-11，V100，最终镜像）
 
-- batch 0.26/4 seqs + aligner + `max_num_batched_tokens=4096`：600s 音频 **29.1s / 2633 字 / 209 段**；当前生产 26.5s / 2574 字。8 seq 为 15.9s。
-- 90 分钟长音频：4 seq **203.4s / 23813 字 / 1875 段**；8 seq 130.6s。
+- **fast（meeting，无 aligner/live）**：600s **27.4s / 2633 字**；30s 冷 9.8s；显存 6.8→9.3 GiB。
+- **main（完整时间戳）**：600s **29.1s / 2633 字 / 209 段**；90 分钟 4 seq **203.4s / 23813 字 / 1875 段**；aligner 首个时间戳请求懒加载（约 +3–5s，常驻约 +3 GiB）。
 - 2 并发×60s：14.8s；8 并发在 8 seq 下 9.0s。
-- 30s 热态约 4.0s（当前 8.0s）；M4A 30s 11.5s。
-- 模型加载：batch+aligner **58s**；live worker 后台约 30s。
-- live worker（GPU2，0.20）：首包冷 6.5s，稳态 0.4–0.7s；30s 流 14.5s。
-- 显存：4 seq 下 batch 卡刚加载 8.9 GiB、10 分钟后 12.0 GiB、90 分钟后 **14.9 GiB**（父 3.15 + EngineCore 11.7）；live 卡 **5.9 GiB**；两卡最坏约 **20.8 GiB**。8 seq 为 18.2/21.7 GiB。`gpu_memory_utilization` 不是硬上限；Free 后 GPU 归零。
+- live worker：首包冷 6.5s，稳态 0.4–0.7s；30s 流 14.5s。
+- 显存：fast 6.8–9.3 GiB；main batch 6.8–7.1 GiB，首个时间戳后 +约 3 GiB；main live 7.2 GiB；fast+main+live 三卡约 21–24 GiB。`gpu_memory_utilization` 不是硬上限；Free 后 GPU 归零。
 - 生命周期：Free/重载验证无孤儿；`batch_vllm_*`/`live_vllm_*` 透传生效；错误音频返回 gRPC INTERNAL（HTTP 500），不再 200 空文本。
 - 关键坑：LocalAI 的 `HF_HOME` 值可能带单引号（`'/models'`），而 hub 0.36 默认 `$HF_HOME/hub`；`run.sh` 现在会去引号并设置 `HF_HUB_CACHE`。aligner 用 `local_files_only=True`，缓存缺失时快速失败而不是网络挂起。
 

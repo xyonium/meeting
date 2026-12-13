@@ -2,7 +2,7 @@
 
 一个后端镜像、两个模型卡，同时提供：
 
-- **batch**：`POST /v1/audio/transcriptions`，60 秒静音切块 + 8 路批处理 + forced aligner 时间戳；
+- **batch**：`POST /v1/audio/transcriptions`，60 秒静音切块 + 4 路批处理 + 按需 forced aligner 时间戳；
 - **live**：WebSocket `/vosk`，2 秒 chunk、每连接一个 streaming state，供 `live_transcription` ExApp 使用。
 
 设计细节见 [DESIGN.md](DESIGN.md)。
