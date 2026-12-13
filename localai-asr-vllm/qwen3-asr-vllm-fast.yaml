@@ -1,0 +1,38 @@
+backend: qwen-asr-vllm
+known_usecases:
+    - transcript
+name: qwen3-asr-vllm-fast
+parameters:
+    model: Qwen/Qwen3-ASR-1.7B
+options:
+    - gpu:auto
+    - batch_gpu_memory_utilization:0.26
+    - batch_max_model_len:4096
+    - batch_max_num_seqs:4
+    - batch_timestamps:auto
+    - batch_vllm_max_num_batched_tokens:4096
+    - batch_max_new_tokens:1024
+    - batch_max_inference_batch_size:4
+    - live_gpu_memory_utilization:0.20
+    - live_max_model_len:2048
+    - live_max_num_seqs:1
+    - live_vllm_max_num_batched_tokens:2048
+    - live_max_new_tokens:128
+    - live_chunk_size_sec:2.0
+    - live_worker_port:2710
+    - live_max_segment_sec:8.0
+    - live_mode:off
+    - live_gpu:auto
+    - stream_port:2703
+
+artifacts:
+    - name: model
+      target: model
+      source:
+        type: huggingface
+        repo: Qwen/Qwen3-ASR-1.7B
+        revision: main
+      resolved:
+        endpoint: https://huggingface.co
+        revision: 7278e1e70fe206f11671096ffdd38061171dd6e5
+        cache_key: ebb8e91d7e9b0e8da4bda023959000f70685cbf10d95d300af54cab8cd477a19

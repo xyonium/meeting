@@ -11,7 +11,7 @@ services:
       - ASR_BACKEND=localai
       # 容器在默认 bridge 上，用宿主机网关访问 LocalAI 映射到宿主机的 8080
       - LOCALAI_BASE_URL=http://172.17.0.1:8080
-      - LOCALAI_ASR_MODEL=qwen3-asr-vllm
+      - LOCALAI_ASR_MODEL=qwen3-asr-vllm-fast
       - LOCALAI_ASR_CONCURRENCY=4
       # 纪要 LLM 也走同一个 LocalAI。容器内 127.0.0.1 指向容器自身，必须用
       # 宿主机网桥地址；否则页面会报「本地大模型不可达」，纪要生成必然失败。

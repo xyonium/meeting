@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -131,27 +132,37 @@ class LiveClient:
             return
         self.proc = None
         try:
-            self._post("/shutdown", {}, timeout=10.0)
+            self._post("/shutdown", {}, timeout=3.0)
         except Exception:
             pass
         try:
-            proc.wait(timeout=10.0)
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        # The worker is a session leader (start_new_session=True); its
+        # EngineCore child shares the process group.  Kill the whole group so
+        # a stuck worker cannot leave an orphan EngineCore holding GPU memory.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=3.0)
             return
         except subprocess.TimeoutExpired:
             pass
         try:
-            proc.terminate()
-            proc.wait(timeout=5.0)
-            return
-        except subprocess.TimeoutExpired:
-            pass
+            os.killpg(proc.pid, signal.SIGKILL)
         except Exception:
-            pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
         try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=3.0)
         except Exception:
             pass

@@ -21,6 +21,7 @@ def test_backend_config_defaults():
     assert cfg.stream_port == 2703
     assert cfg.live_mode == "preload"
     assert cfg.chunk_sec == 60.0
+    assert cfg.batch_timestamps == "always"
 
 
 def test_backend_config_overrides():

@@ -11,6 +11,7 @@ VOLUME=${VOLUME:-localai_backends}
 CONTAINER=${CONTAINER:-localai-api-1}
 MODEL=${MODEL:-qwen3-asr-vllm}
 MODEL_YAML=${MODEL_YAML:-$(cd "$(dirname "$0")" && pwd)/qwen3-asr-vllm.yaml}
+MODEL_YAML_FAST=${MODEL_YAML_FAST:-$(cd "$(dirname "$0")" && pwd)/qwen3-asr-vllm-fast.yaml}
 PORT=${PORT:-2703}
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -61,6 +62,13 @@ if [ -f "$MODEL_YAML" ]; then
   # will fail with "permission denied" when it tries to read the model card.
   docker exec "$CONTAINER" chown 10001:10001 /models/qwen3-asr-vllm.yaml
   docker exec "$CONTAINER" chmod 0644 /models/qwen3-asr-vllm.yaml
+fi
+
+if [ -f "$MODEL_YAML_FAST" ]; then
+  log "复制 fast 模型卡到 /models"
+  docker cp "$MODEL_YAML_FAST" "$CONTAINER:/models/qwen3-asr-vllm-fast.yaml"
+  docker exec "$CONTAINER" chown 10001:10001 /models/qwen3-asr-vllm-fast.yaml
+  docker exec "$CONTAINER" chmod 0644 /models/qwen3-asr-vllm-fast.yaml
 fi
 
 log "重启 LocalAI 让它发现新后端"

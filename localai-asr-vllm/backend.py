@@ -44,7 +44,7 @@ from config import (  # noqa: E402
 
 _ONE_DAY_IN_SECONDS = 60 * 60 * 24
 MAX_WORKERS = int(os.environ.get("PYTHON_GRPC_MAX_WORKERS", "8"))
-_LIVE_STOP_TIMEOUT = 20.0
+_LIVE_STOP_TIMEOUT = 4.0
 
 
 def _segments_to_proto(merged_ts, granularity: str):
@@ -303,8 +303,23 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 return backend_pb2.Result(success=False, message=str(err))
         return backend_pb2.Result(success=True, message="Model loaded successfully")
 
+    def begin_shutdown(self) -> None:
+        """Non-blocking signal-handler path; never waits on _load_lock."""
+        self._shutdown.set()
+        self._live_generation += 1
+        try:
+            if self.ws is not None:
+                self.ws.stop()
+        except Exception:
+            pass
+
     def Free(self, request, context):
-        with self._load_lock:
+        # LocalAI's Free timeout is ~5 s.  If a LoadModel is in progress we
+        # must not block the RPC (or a SIGTERM handler) for the full 58 s.
+        if not self._load_lock.acquire(timeout=1.0):
+            self._shutdown.set()
+            return backend_pb2.Result(success=False, message="load in progress")
+        try:
             self._shutdown.set()
             self._live_generation += 1
             if self.ws is not None:
@@ -322,7 +337,9 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 self.batch = None
             self.cfg = None
             self._live_ready.clear()
-            return backend_pb2.Result(success=True, message="Model unloaded")
+        finally:
+            self._load_lock.release()
+        return backend_pb2.Result(success=True, message="Model unloaded")
 
     # ------------------------------------------------------------------
     # batch
@@ -340,6 +357,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         context_text = request.prompt.strip() if request.prompt and request.prompt.strip() else ""
         granularities = list(request.timestamp_granularities or [])
         granularity = "word" if "word" in granularities else "segment"
+        requested_ts = bool(granularities)
         wav, sr = read_mono_16k(audio_path)
         if len(wav) <= cfg.chunk_sec * cfg.single_shot_mult * sr:
             pieces = [(wav, sr)]
@@ -351,7 +369,7 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
                 search_sec=cfg.chunk_search_sec,
                 min_sec=cfg.chunk_min_sec,
             )
-        return language, context_text, granularity, wav, sr, pieces
+        return language, context_text, granularity, requested_ts, wav, sr, pieces
 
     def _merge_ts(self, pieces, results):
         merged = []
@@ -371,10 +389,12 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         if batch is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "model not loaded")
         try:
-            language, ctx, granularity, wav, sr, pieces = self._prepare(request)
+            language, ctx, granularity, requested_ts, wav, sr, pieces = self._prepare(request)
             from engine_base import BatchItem
 
-            want_ts = bool(getattr(batch, "has_aligner", False))
+            want_ts = bool(getattr(batch, "supports_aligner", False)) and (
+                requested_ts or self.cfg.batch_timestamps == "always"
+            )
             futures_ = [
                 batch.enqueue(BatchItem(audio=piece, language=language, context=ctx, want_ts=want_ts))
                 for piece in pieces
@@ -410,10 +430,12 @@ class BackendServicer(backend_pb2_grpc.BackendServicer):
         if batch is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "model not loaded")
         try:
-            language, ctx, granularity, wav, sr, pieces = self._prepare(request)
+            language, ctx, granularity, requested_ts, wav, sr, pieces = self._prepare(request)
             from engine_base import BatchItem
 
-            want_ts = bool(getattr(batch, "has_aligner", False))
+            want_ts = bool(getattr(batch, "supports_aligner", False)) and (
+                requested_ts or self.cfg.batch_timestamps == "always"
+            )
             futures_ = [
                 batch.enqueue(BatchItem(audio=piece, language=language, context=ctx, want_ts=want_ts))
                 for piece in pieces
@@ -480,7 +502,7 @@ def serve(address):
     def signal_handler(sig, frame):
         print("Received termination signal. Shutting down...", file=sys.stderr)
         try:
-            servicer.Free(None, None)
+            servicer.begin_shutdown()
         except Exception:
             pass
         server.stop(0)

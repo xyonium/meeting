@@ -57,7 +57,7 @@ class _FakeModel:
 
 @pytest.fixture
 def fake_qwen_asr(monkeypatch):
-    state: dict = {"llm_calls": [], "model": _FakeModel()}
+    state: dict = {"llm_calls": [], "model": _FakeModel(), "aligner_calls": []}
 
     class FakeQwen3ASRModel:
         @classmethod
@@ -66,8 +66,23 @@ def fake_qwen_asr(monkeypatch):
             return state["model"]
 
     fake_mod = types.ModuleType("qwen_asr")
+    fake_mod.__path__ = []
     fake_mod.Qwen3ASRModel = FakeQwen3ASRModel
     monkeypatch.setitem(sys.modules, "qwen_asr", fake_mod)
+
+    inference_mod = types.ModuleType("qwen_asr.inference")
+    inference_mod.__path__ = []
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference", inference_mod)
+    aligner_mod = types.ModuleType("qwen_asr.inference.qwen3_forced_aligner")
+
+    class FakeForcedAligner:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            state["aligner_calls"].append((args, kwargs))
+            return SimpleNamespace()
+
+    aligner_mod.Qwen3ForcedAligner = FakeForcedAligner
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference.qwen3_forced_aligner", aligner_mod)
 
     fake_torch = types.ModuleType("torch")
     fake_torch.float16 = "float16"
@@ -109,12 +124,11 @@ def test_load_builds_kwargs_filters_none_and_sets_has_aligner(fake_qwen_asr):
     eng_with = BatchEngine(cfg_with)
     eng_with.load()
     try:
-        assert eng_with.has_aligner is True
+        assert eng_with.has_aligner is False
+        assert eng_with.supports_aligner is True
         kwargs = fake_qwen_asr["llm_calls"][-1]
         assert kwargs == {
             "model": "Qwen/Qwen3-ASR-1.7B",
-            "forced_aligner": "Qwen/Qwen3-ForcedAligner-0.6B",
-            "forced_aligner_kwargs": {"device_map": "cuda:0", "dtype": "bfloat16", "local_files_only": True},
             "max_inference_batch_size": 8,
             "max_new_tokens": 512,
             "gpu_memory_utilization": 0.25,
@@ -131,6 +145,7 @@ def test_load_builds_kwargs_filters_none_and_sets_has_aligner(fake_qwen_asr):
     eng_without.load()
     try:
         assert eng_without.has_aligner is False
+        assert eng_without.supports_aligner is False
         kwargs = fake_qwen_asr["llm_calls"][-1]
         assert "forced_aligner" not in kwargs
         assert "forced_aligner_kwargs" not in kwargs

@@ -50,6 +50,7 @@ class BackendConfig:
     live_max_segment_sec: float = 8.0
     live_mode: str = "preload"  # preload | lazy | off
     live_gpu: str = "auto"
+    batch_timestamps: str = "always"  # auto | always
     chunk_sec: float = 60.0
     chunk_search_sec: float = 6.0
     chunk_min_sec: float = 20.0
@@ -72,6 +73,9 @@ class BackendConfig:
         if cfg.live_mode not in ("preload", "lazy", "off"):
             raise ValueError(f"live_mode must be preload, lazy or off; got {cfg.live_mode!r}")
         cfg.live_gpu = str(o.get("live_gpu", "auto")).strip()
+        cfg.batch_timestamps = str(o.get("batch_timestamps", "always")).strip().lower()
+        if cfg.batch_timestamps not in ("auto", "always"):
+            raise ValueError("batch_timestamps must be auto or always")
         cfg.chunk_sec = float(o.get("chunk_sec", os.environ.get("QWEN_ASR_CHUNK_SEC", "60")))
         cfg.chunk_search_sec = float(o.get("chunk_search_sec", os.environ.get("QWEN_ASR_CHUNK_SEARCH_SEC", "6")))
         cfg.chunk_min_sec = float(o.get("chunk_min_sec", os.environ.get("QWEN_ASR_CHUNK_MIN_SEC", "20")))

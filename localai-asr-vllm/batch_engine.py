@@ -29,7 +29,7 @@ from engine_base import BatchItem, BatchResult, EngineConfig, shutdown_vllm_mode
 
 _STOP = object()
 _BATCH_WAIT_SEC = 0.030
-_UNLOAD_TIMEOUT_SEC = 10.0
+_UNLOAD_TIMEOUT_SEC = 3.0
 
 
 def _split_by_want_ts(
@@ -65,10 +65,13 @@ class BatchEngine:
     """Single-worker dynamic batching wrapper around ``Qwen3ASRModel.LLM``."""
 
     has_aligner: bool = False
+    supports_aligner: bool = False
 
     def __init__(self, cfg: EngineConfig):
         self.cfg = cfg
-        self.has_aligner = bool(cfg.forced_aligner)
+        self.supports_aligner = bool(cfg.forced_aligner)
+        self.has_aligner = False
+        self._aligner: Any = None
         self._model: Any = None
         self._queue: queue.Queue[Any] | None = None
         self._worker: threading.Thread | None = None
@@ -88,31 +91,12 @@ class BatchEngine:
             from qwen_asr import Qwen3ASRModel
 
             cfg = self.cfg
-            aligner_kwargs = None
-            if cfg.forced_aligner:
-                import torch
-
-                dtype = {
-                    "float16": torch.float16,
-                    "fp16": torch.float16,
-                    "bfloat16": torch.bfloat16,
-                    "bf16": torch.bfloat16,
-                    "float32": torch.float32,
-                    "fp32": torch.float32,
-                }.get(str(cfg.aligner_dtype).lower(), torch.float16)
-                aligner_kwargs = {
-                    "device_map": "cuda:0" if torch.cuda.is_available() else "cpu",
-                    "dtype": dtype,
-                    # Fail fast if the aligner is not pre-downloaded; the
-                    # legacy HF cache under /models is not a hub cache and a
-                    # missing file otherwise turns into a multi-minute
-                    # network wait inside LoadModel.
-                    "local_files_only": True,
-                }
+            # Do NOT pass forced_aligner here: the 0.6B aligner is loaded on
+            # the first request that actually asks for timestamps.  Most
+            # meeting batches are text-only, so this keeps ~1.2 GiB of weights
+            # and the aligner activation cache out of the batch GPU.
             raw_kwargs: dict[str, Any] = {
                 "model": cfg.model_path,
-                "forced_aligner": cfg.forced_aligner or None,
-                "forced_aligner_kwargs": aligner_kwargs,
                 "max_inference_batch_size": cfg.max_inference_batch_size,
                 "max_new_tokens": cfg.max_new_tokens,
                 "gpu_memory_utilization": cfg.gpu_memory_utilization,
@@ -135,7 +119,7 @@ class BatchEngine:
             )
             with self._queue_lock:
                 self._model = model
-                self.has_aligner = bool(cfg.forced_aligner)
+                self.has_aligner = False
                 self._queue = q
                 self._worker = worker
                 worker.start()
@@ -241,6 +225,33 @@ class BatchEngine:
         finally:
             model = None
 
+    def _ensure_aligner(self, model: Any) -> None:
+        """Load the forced aligner lazily, inside the batch worker thread."""
+        if not self.supports_aligner or self._aligner is not None:
+            return
+        import torch
+        from qwen_asr.inference.qwen3_forced_aligner import Qwen3ForcedAligner
+
+        dtype = {
+            "float16": torch.float16,
+            "fp16": torch.float16,
+            "bfloat16": torch.bfloat16,
+            "bf16": torch.bfloat16,
+            "float32": torch.float32,
+            "fp32": torch.float32,
+        }.get(str(self.cfg.aligner_dtype).lower(), torch.float16)
+        aligner = Qwen3ForcedAligner.from_pretrained(
+            self.cfg.forced_aligner,
+            device_map="cuda:0" if torch.cuda.is_available() else "cpu",
+            dtype=dtype,
+            # The legacy HF cache under /models is not a hub cache; fail fast
+            # instead of hanging on a network lookup.
+            local_files_only=True,
+        )
+        model.forced_aligner = aligner
+        self._aligner = aligner
+        self.has_aligner = True
+
     def _run_sub_batch(
         self,
         model: Any,
@@ -248,6 +259,8 @@ class BatchEngine:
         want_ts: bool,
     ) -> None:
         try:
+            if want_ts:
+                self._ensure_aligner(model)
             raw_results = list(
                 model.transcribe(
                     audio=[item.audio for item, _ in sub_batch],
